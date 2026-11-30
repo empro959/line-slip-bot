@@ -6434,8 +6434,20 @@ class TestVagueTimeFilled(unittest.TestCase):
         self.assertEqual((word, hhmm), ("เย็น", "17:00"))
         self.assertEqual(info["time_hhmm"], "17:00")
 
+    def test_it_is_an_open_arrival_not_a_fixed_slot(self):
+        """🔴 หัวใจ — 'เย็น' = เข้าได้ตั้งแต่ 17:00 เป็นต้นไป ไม่ใช่นัดตรง 17:00
+
+        เจ้าของอธิบาย 30 พ.ย. 69: พนักงานกะกลางคืนเข้า 16:00 · 17:00 พร้อมบริการ
+        ถ้าเขียนเป็น '17:00' เฉยๆ พนักงานจะนึกว่านัดเป๊ะ แล้วไปคิดว่าลูกค้าไม่มา"""
+        info = {"resv_date": datetime.now(app.TZ).date().isoformat()}
+        app._resv_fill_vague_time(info, "เย็นนี้")
+
+        self.assertIn("เป็นต้นไป", info["datetime"])
+        self.assertIn("เป็นต้นไป", app._resv_when_label(info))
+        self.assertIn("เป็นต้นไป", info["note"])
+
     def test_provenance_is_recorded_in_the_note(self):
-        """🔴 หัวใจ — การ์ดต้องบอกว่าเวลานี้มาจากการตีความ ไม่ใช่ลูกค้าบอกมาตรงๆ"""
+        """การ์ดต้องบอกว่าเวลานี้มาจากนิยามของร้าน ไม่ใช่ลูกค้าบอกมาตรงๆ"""
         info = {}
         app._resv_fill_vague_time(info, "เย็นนี้")
 
@@ -6506,6 +6518,25 @@ class TestDecidedTimeReachesTheCard(unittest.TestCase):
         app._resv_fill_vague_time(info, "เย็นนี้")
 
         self.assertIn("17:00", app._resv_when_label(info))
+
+    def test_open_arrival_survives_to_the_summary_line(self):
+        """🔴 การ์ดสรุปไม่โชว์ช่องหมายเหตุ → ป้าย 'เป็นต้นไป' ต้องอยู่ในบรรทัดเวลา"""
+        info = {"customer": "คุณปั้น", "people": "4 ท่าน", "table": "A11",
+                "resv_date": self.today}
+        app._resv_fill_vague_time(info, "เย็นนี้")
+        rid = app.save_reservation("G", "พนักงาน", info, "จองโต๊ะ A11 เย็นนี้", "G")
+
+        with app._db() as conn:
+            row = dict(conn.execute("SELECT * FROM reservations WHERE id=?", (rid,)).fetchone())
+
+        self.assertIn("เป็นต้นไป", app._resv_line(row), app._resv_line(row))
+
+    def test_a_real_appointment_has_no_open_suffix(self):
+        """ลูกค้านัดเวลาแน่นอน ต้องไม่ติดป้าย 'เป็นต้นไป' — คนละความหมาย"""
+        info = {"customer": "คุณบี", "resv_date": self.today,
+                "datetime": "วันนี้ 19:30", "time_hhmm": "19:30"}
+
+        self.assertNotIn("เป็นต้นไป", app._resv_when_label(info))
 
     def test_walkin_time_shows_on_the_card(self):
         """เส้น walk-in ก็ตั้งแค่ time_hhmm เหมือนกัน — ต้องโชว์ด้วย"""
