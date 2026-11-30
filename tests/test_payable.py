@@ -6370,3 +6370,50 @@ class TestBillVendorCheck(PayableTestCase):
         today = datetime.now(app.TZ).date()
         self.assertIn(f"บิล {today.day:02d}/{today.month:02d} 2,752", msg,
                       "ต้องเติมวัน/เดือนและยอดให้ครบ พิมพ์ตามได้ทันที\n" + msg)
+
+
+class TestVagueTimeQuestion(unittest.TestCase):
+    """ลูกค้าบอก 'เย็นนี้' แล้วบอทถาม 'กี่โมงครับ?' ลอยๆ — เหมือนไม่ได้ฟัง
+
+    🔴 เคสจริง 30/11/2569:
+      'จองโต๊ะ A11 / เย็นนี้ / คุณปั้น. 4ที่'
+      → 'รับจองแล้วครับ ... 1) กี่โมงครับ?'
+
+    ⚖️ **ไม่เดาเวลาให้** — 'เย็น' กว้าง 17:00-20:00 เดาผิด = โต๊ะถูกกันผิดเวลา
+       และพนักงานเห็นเป็นเวลาที่ยืนยันแล้ว แยกไม่ออกว่าบอทเดาหรือลูกค้าบอก
+       → ถามเจาะในช่วงที่เขาบอกมา พร้อมตัวเลือกให้ตอบสั้นๆ แทน"""
+
+    def test_the_real_case_asks_within_the_window(self):
+        q = app._resv_ask_time("จองโต๊ะ A11\nเย็นนี้\nคุณปั้น. 4ที่")
+
+        self.assertIn("เย็น", q, "ต้องอ้างคำที่ลูกค้าใช้ ไม่ใช่ถามลอยๆ")
+        self.assertIn("17:00", q)
+        self.assertIn("19:00", q)
+        self.assertNotEqual(q, app._RESV_ASK["time"])
+
+    def test_each_window_offers_its_own_hours(self):
+        for word, must in (("บ่าย", "14:00"), ("ค่ำ", "20:00"), ("ดึก", "22:00"),
+                           ("กลางวัน", "12:00"), ("หัวค่ำ", "19:00")):
+            with self.subTest(word=word):
+                q = app._resv_ask_time(f"จองโต๊ะ {word}นี้ 4 คน")
+                self.assertIn(must, q, q)
+
+    def test_specific_window_wins_over_the_broader_one(self):
+        """'เที่ยงวัน' ต้องไม่ตกไปเข้าเงื่อนไขของคำที่กว้างกว่า"""
+        self.assertIn("12:00", app._resv_ask_time("จองเที่ยงวันนี้"))
+        self.assertIn("11:30", app._resv_ask_time("จองเที่ยงวันนี้"))
+
+    def test_no_vague_word_keeps_the_plain_question(self):
+        """ไม่ได้บอกช่วงมา = ถามแบบเดิม ห้ามเดาช่วงให้เอง"""
+        for t in ("จองโต๊ะ A11 คุณปั้น 4 ที่", "จองพรุ่งนี้ 4 คน", "", None):
+            with self.subTest(t=t):
+                self.assertEqual(app._resv_ask_time(t), app._RESV_ASK["time"])
+
+    def test_question_never_states_a_time_as_decided(self):
+        """🔴 หัวใจ — คำถามต้องเป็นคำถาม ห้ามมีข้อความที่อ่านแล้วนึกว่าบอทลงเวลาให้แล้ว"""
+        q = app._resv_ask_time("เย็นนี้")
+
+        self.assertTrue(q.rstrip().endswith(")") or q.rstrip().endswith("?"), q)
+        self.assertIn("?", q, "ต้องยังเป็นคำถาม")
+        for decided in ("บันทึก", "ลงเวลา", "เรียบร้อย", "ยืนยัน"):
+            self.assertNotIn(decided, q, f"ห้ามมีคำว่า '{decided}' ในคำถาม")
