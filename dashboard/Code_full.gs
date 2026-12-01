@@ -1727,7 +1727,9 @@ function debugReports(){
 // และเคยหลุดไปอยู่ในลิสต์งานค้างจริงมาแล้ว — 29 ก.ค. 2026)
 // 👉 ร้านหยุดวันไหนเพิ่ม ใส่เพิ่มตรงนี้ได้เลย
 // (เจ้าของยืนยัน 18/08/26: ก.ค. 2026 หยุด 29 กับ 30 → ก.ค. มี 29 วันจาก 31 = ครบถูกต้องแล้ว)
-var CLOSED_DAYS = ['2026-07-29', '2026-07-30'];
+// (เจ้าของยืนยัน 01/12/26: หยุด 26 ต.ค. 2026 วันเดียว · 5 พ.ย. กับ 18 พ.ย. ร้านเปิด แต่ POS ไม่ส่งเมล
+//  → สองวันนั้น "ห้าม" ใส่ที่นี่ ต้องให้ POS ส่งรายงานซ้ำ ไม่งั้นยอดวันนั้นหายเงียบ)
+var CLOSED_DAYS = ['2026-07-29', '2026-07-30', '2026-10-26'];
 
 // ===== ตรวจสอบว่าเดือนไหนมี "ข้อมูลรายวัน (daily_totals)" — รันแล้วก๊อป log มาดู =====
 function _ymOfPeriod_(period){
@@ -1876,7 +1878,10 @@ function fillMissingDays(){
     // กันโดนตัดกลางคันที่ 6 นาที — เหลือน้อยกว่า 60 วิ หยุดเองดีกว่าถูกฆ่ากลางทาง
     if(_waitBudgetLeft_() < 60){ stopped='เวลารันใกล้ครบ 6 นาที'; left.push(iso); continue; }
     Logger.log('───── '+(i+1)+'/'+before.all.length+'  กู้ '+iso+' ─────');
-    try { _importPosOneDate_(iso, before.all); done++; }
+    // 🪤 ไม่ done++ ตรงนี้: หาเมลไม่เจอ _importPosOneDate_ แค่ log ❌ แล้ว return (ไม่ throw)
+    //    เดิมนับว่าสำเร็จ → log ขึ้น "กู้สำเร็จ 3 · เหลือขาด 3" + rebuild ฟรีทุกเช้า (พบ 23 พ.ย. 69)
+    //    นับจากไฟล์จริงข้างล่างแทน
+    try { _importPosOneDate_(iso, before.all); }
     catch(e){
       Logger.log('❌ '+iso+' พัง: '+e);
       if(/rate limit|quota/i.test(String(e))){ stopped='โควตา OCR หมดช่วงนี้'; left.push(iso); }
@@ -1884,6 +1889,8 @@ function fillMissingDays(){
   }
 
   Logger.log('─────────────────────────────');
+  var stillSet={}; _missingDays_().all.forEach(function(x){ stillSet[x]=true; });
+  before.all.forEach(function(iso){ if(!stillSet[iso]) done++; });
   if(done){
     Logger.log('🔄 สร้างข้อมูลเดือนใหม่ให้ dashboard...');
     try { rebuildNow(); } catch(e){ Logger.log('⚠️ rebuildNow พัง: '+e+' — กู้วันสำเร็จแล้ว กด rebuildNow เองอีกที'); }

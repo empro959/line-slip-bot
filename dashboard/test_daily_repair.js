@@ -162,5 +162,53 @@ console.log('20) ทิศกลับ: ไม่มีทั้งวันข�
   chk('ไม่เรียกตัวนำเข้า', logs.join().indexOf('[import]')<0);
   chk('ไม่เรียก fillMissingDays', logs.join().indexOf('[fillMissingDays]')<0); }
 
+// ═══ fillMissingDays ตัวจริง + _missingDays_ ตัวจริง (พบ 23 พ.ย. 69: "กู้สำเร็จ 3 · เหลือขาด 3") ═══
+// สตับแค่ขอบ Drive/Gmail — ตัวนับและ CLOSED_DAYS ต้องเป็นของจริง
+function ctxReal(o){
+  const c={ console, Logger:{log:m=>logs.push(String(m))},
+    PropertiesService:{getScriptProperties:()=>({getProperty:()=>null,setProperty:()=>{},deleteProperty:()=>{}})} };
+  vm.createContext(c); vm.runInContext(src, c);
+  c.loadDaily_=()=>o.data();
+  c._importPosOneDate_=(iso)=>{ logs.push('[import]'+iso); if(o.onImport) o.onImport(iso); };
+  c.rebuildNow=()=>{ logs.push('[rebuildNow]'); };
+  c._fillIncompleteDays_=()=>({done:0, still:[], gaveup:[]});
+  return c;
+}
+// ต.ค.+พ.ย. 2026 ครบทุกวัน ยกเว้นวันที่ส่งมา
+const monthsExcept=(skip)=>{ const out=[];
+  [['2026-10',31],['2026-11',30]].forEach(([ym,n])=>{ for(let d=1;d<=n;d++){
+    const k=ym+'-'+('0'+d).slice(-2); if(skip.indexOf(k)<0) out.push({date:k}); }});
+  return out; };
+
+console.log('21) CLOSED_DAYS: 26 ต.ค. หยุด · 5 พ.ย. และ 18 พ.ย. ร้านเปิด ห้ามอยู่ในลิสต์');
+{ const c=ctxReal({data:()=>[]});
+  const cd=vm.runInContext('CLOSED_DAYS', c);
+  chk('มี 2026-10-26', cd.indexOf('2026-10-26')>=0, cd.join());
+  chk('ไม่มี 2026-11-05', cd.indexOf('2026-11-05')<0);
+  chk('ไม่มี 2026-11-18', cd.indexOf('2026-11-18')<0); }
+
+console.log('22) _missingDays_ จริง: 26 ต.ค. = วันหยุด ไม่ใช่วันขาด · 5/18 พ.ย. ยังขาด');
+{ const c=ctxReal({data:()=>monthsExcept(['2026-10-26','2026-11-05','2026-11-18'])});
+  const r=c._missingDays_();
+  chk('ขาดแค่ 5 กับ 18 พ.ย.', r.all.join()==='2026-11-05,2026-11-18', r.all.join());
+  chk('26 ต.ค. ไปอยู่ช่อง closed', r.rows.some(x=>x.closed.indexOf('2026-10-26')>=0)); }
+
+console.log('23) fillMissingDays: หาเมลไม่เจอ → ต้องนับ "กู้สำเร็จ 0" และไม่ rebuild');
+{ logs=[]; const c=ctxReal({data:()=>monthsExcept(['2026-11-05','2026-11-18'])});
+  c.fillMissingDays();
+  const L=logs.join(' | ');
+  chk('เรียกนำเข้าทั้ง 2 วัน', L.includes('[import]2026-11-05') && L.includes('[import]2026-11-18'), L);
+  chk('สรุป กู้สำเร็จ 0 วัน', L.includes('กู้สำเร็จ 0 วัน · เหลือขาดอีก 2 วัน'), L);
+  chk('ไม่ rebuild เปล่าๆ', !L.includes('[rebuildNow]')); }
+
+console.log('24) ทิศกลับ: กู้ได้ 1 ใน 2 วัน → นับ 1 และ rebuild');
+{ logs=[]; let data=monthsExcept(['2026-11-05','2026-11-18']);
+  const c=ctxReal({data:()=>data,
+    onImport:iso=>{ if(iso==='2026-11-05') data=data.concat([{date:iso}]); }});
+  c.fillMissingDays();
+  const L=logs.join(' | ');
+  chk('สรุป กู้สำเร็จ 1 วัน', L.includes('กู้สำเร็จ 1 วัน · เหลือขาดอีก 1 วัน'), L);
+  chk('rebuild 1 ครั้ง', (L.match(/\[rebuildNow\]/g)||[]).length===1, L); }
+
 console.log(fails? '\n🔴 ตก '+fails+' เคส' : '\n🟢 ผ่านทุกเคส');
 process.exit(fails?1:0);
