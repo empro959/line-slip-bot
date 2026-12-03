@@ -210,5 +210,85 @@ console.log('24) ทิศกลับ: กู้ได้ 1 ใน 2 วัน 
   chk('สรุป กู้สำเร็จ 1 วัน', L.includes('กู้สำเร็จ 1 วัน · เหลือขาดอีก 1 วัน'), L);
   chk('rebuild 1 ครั้ง', (L.match(/\[rebuildNow\]/g)||[]).length===1, L); }
 
+// ═══ ใบมีในเมลแต่อ่านไม่สำเร็จ → "ไม่ทราบ" ไม่ใช่ 0 (เคสจริง 18/11 · พบ 2 ธ.ค. 69) ═══
+// เรียก _importPosOneDate_ / pdfToText_ / _fillIncompleteDays_ / rebuildMonths_ ตัวจริง · สตับแค่ Drive/เมล/ตัวแกะข้อความ
+function ctxOcr(o){
+  const props={}; let data=(o.daily||[]).slice();
+  const att=n=>({getName:()=>n, copyBlob:()=>n});
+  const c={ console, Logger:{log:m=>logs.push(String(m))},
+    Utilities:{getUuid:()=>'x', sleep:()=>{}, formatDate:()=>''},
+    PropertiesService:{getScriptProperties:()=>({getProperty:k=>(k in props?props[k]:null),setProperty:(k,v)=>{props[k]=v;},deleteProperty:k=>{delete props[k];}})},
+    Drive:{Files:{insert:(m,blob)=>{ const e=(o.bad()||{})[blob.split('_')[0]]; if(e&&e!=='blank') throw new Error(e); return {id:blob}; }, remove:()=>{}}},
+    DocumentApp:{openById:id=>({getBody:()=>({getText:()=>((o.bad()||{})[id.split('_')[0]]==='blank'?' ':id)})})},
+    _p:props };
+  vm.createContext(c); vm.runInContext(src, c);
+  const files=o.files||['SaleReport_1.PDF','PayoutReport_1.PDF','BalanceCashDrawer_1.PDF','SalesSummaryReportByCustomer_1.PDF'];
+  c._findPosMsg_=()=>({how:'หัวเรื่อง', msg:{getSubject:()=>'s', getDate:()=>'d', getAttachments:()=>files.map(att)}});
+  c.dailyDate_=()=>({key:'2026-11-18', period:'พฤศจิกายน 2569'});
+  c.parseSale_=()=>({cats:[{category:'ส้มตำ',amount:45755.3}]});
+  c.parsePayout_=()=>({records:[{category:'วัตถุดิบ',amount:55938.5}]});
+  c.parseBalance_=()=>({'เงินสด':45755.3}); c.parseBalanceTotal_=()=>45755.3; c.parseBalanceZones_=()=>({});
+  c.parseSaleItems_=()=>[]; c.parseVoids_=()=>({}); c.parseBills_=()=>7; c.parseCustomerCredit_=()=>[{name:'ก',amount:1}];
+  c.loadDaily_=()=>data; c.saveDaily_=d=>{data=d;}; c.fetchSlipMap_=()=>({});
+  c.writeMonths_=m=>{ c._months=m; };
+  c._day=()=>data.find(x=>x.date==='2026-11-18');
+  return c;
+}
+const QUOTA='User rate limit exceeded for OCR';
+
+console.log('25) Payout ชนโควตา วันใหม่ → ค่าใช้จ่าย = ไม่ทราบ ไม่ใช่ 0 · dashboard ก็ต้องไม่ทราบ');
+{ logs=[]; const c=ctxOcr({bad:()=>({PayoutReport:QUOTA})});
+  c._importPosOneDate_('2026-11-18');
+  chk('expenses = null', c._day().expenses===null, JSON.stringify(c._day().expenses));
+  chk('จดว่าอ่าน pay ไม่สำเร็จ', (c._day().ocr_fail||[]).join()==='pay', JSON.stringify(c._day().ocr_fail));
+  chk('log ไม่โกหกว่าไม่มีไฟล์', !logs.join().includes('ไม่มี PayoutReport ในอีเมลนี้'));
+  const t=c._months[0].daily_totals[0];
+  chk('dashboard: expenses/profit = null', t.expenses===null && t.profit===null, JSON.stringify(t));
+  chk('อยู่ในคิวกู้ แม้วิธีชำระครบ', c._incompleteDays_().todo.join()==='2026-11-18'); }
+
+console.log('26) ใบลูกค้าอ่านไม่ได้ → บิล/ลูกหนี้ = null · rebuild ไม่พัง');
+{ logs=[]; const c=ctxOcr({bad:()=>({SalesSummaryReportByCustomer:QUOTA})});
+  c._importPosOneDate_('2026-11-18');
+  chk('บิล/ลูกหนี้ = null', c._day().bills===null && c._day().credit===null);
+  chk('rebuild ผ่าน', !!c._months); }
+
+console.log('27) รอบหน้าอ่านได้ครบ → เลขจริงเข้า ธงหาย ออกจากคิว');
+{ logs=[]; let bad={PayoutReport:QUOTA,BalanceCashDrawer:QUOTA,SalesSummaryReportByCustomer:QUOTA};
+  const c=ctxOcr({bad:()=>bad});
+  c._importPosOneDate_('2026-11-18'); chk('ธง 3 ใบ', c._day().ocr_fail.length===3, JSON.stringify(c._day().ocr_fail));
+  bad={}; c._fillIncompleteDays_();
+  chk('ค่าใช้จ่ายจริง', c._day().expenses[0].amount===55938.5);
+  chk('บิลจริง', c._day().bills===7);
+  chk('ธงหาย', !c._day().ocr_fail);
+  chk('ออกจากคิว', c._incompleteDays_().todo.length===0); }
+
+console.log('28) เศษโค้ดเก่า expenses=[] + Payout อ่านไม่ได้อีก → ต้องเป็นไม่ทราบ ไม่ค้างที่ 0');
+{ logs=[]; const c=ctxOcr({daily:[{date:'2026-11-18',period:'พฤศจิกายน 2569',sales:[{category:'ส',amount:1}],expenses:[],payments:{}}], bad:()=>({PayoutReport:QUOTA})});
+  c._importPosOneDate_('2026-11-18');
+  chk('expenses = null', c._day().expenses===null); }
+
+console.log('29) ทิศกลับ: มีค่าเดิมที่เชื่อได้ → คงไว้ ไม่ติดธง');
+{ logs=[]; const c=ctxOcr({daily:[{date:'2026-11-18',period:'พฤศจิกายน 2569',sales:[{category:'ส',amount:1}],expenses:[{category:'x',amount:9}],payments:{'เงินสด':1},bills:3,credit:[]}],
+    bad:()=>({PayoutReport:QUOTA,BalanceCashDrawer:QUOTA,SalesSummaryReportByCustomer:QUOTA})});
+  c._importPosOneDate_('2026-11-18'); const d=c._day();
+  chk('คงค่าใช้จ่าย/วิธีชำระ/บิล', d.expenses[0].amount===9 && d.payments['เงินสด']===1 && d.bills===3, JSON.stringify(d));
+  chk('ไม่ติดธง', !d.ocr_fail); }
+
+console.log('30) ทิศกลับ: ไม่มีไฟล์ Payout ในเมลจริงๆ → เหมือนเดิม ([]) ไม่ติดธง');
+{ logs=[]; const c=ctxOcr({files:['SaleReport_1.PDF','BalanceCashDrawer_1.PDF','SalesSummaryReportByCustomer_1.PDF'], bad:()=>({})});
+  c._importPosOneDate_('2026-11-18');
+  chk('[] และไม่มีธง', Array.isArray(c._day().expenses) && !c._day().ocr_fail); }
+
+console.log('31) ชนโควตาไม่นับครั้ง · ใบเสียจริงนับแล้วเลิกที่ 3');
+{ logs=[]; let bad={PayoutReport:QUOTA}; const c=ctxOcr({bad:()=>bad});
+  c._importPosOneDate_('2026-11-18');
+  for(let i=0;i<5;i++) c._fillIncompleteDays_();
+  chk('โควตา 5 รอบ ยังอยู่ในคิว', c._incompleteDays_().todo.length===1, c._p.POS_NOPAY_TRIES);
+  bad={PayoutReport:'blank'};
+  for(let i=0;i<3;i++) c._fillIncompleteDays_();
+  chk('ใบว่าง 3 รอบ → gaveup', c._incompleteDays_().gaveup.length===1, c._p.POS_NOPAY_TRIES);
+  chk('ยังเป็นไม่ทราบ ไม่ใช่ 0', c._day().expenses===null);
+  chk('QA ถือเป็นเหลือง', c.qaFindings_([c._day()],[]).some(x=>x.code==='OCR_FAIL'&&x.level==='เหลือง')); }
+
 console.log(fails? '\n🔴 ตก '+fails+' เคส' : '\n🟢 ผ่านทุกเคส');
 process.exit(fails?1:0);
