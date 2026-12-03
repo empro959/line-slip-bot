@@ -147,7 +147,11 @@ function _waitBudgetLeft_(){
   return OCR_WAIT_BUDGET_SEC - (Date.now() - _RUN_START_MS) / 1000;
 }
 
-function pdfToText_(blob){ return _ocrTry_(blob, 3); }  // ลองใหม่ได้ถึง 3 ครั้งถ้าชน rate limit
+var _OCR_QUOTA_HIT_ = false;        // true = ยอมแพ้เพราะโควตา OCR (ไม่ใช่ใบเสีย)
+function pdfToText_(blob){          // ลองใหม่ได้ถึง 3 ครั้งถ้าชน rate limit
+  try { return _ocrTry_(blob, 3); }
+  catch(e){ if(/rate limit|quota/i.test(String(e))) _OCR_QUOTA_HIT_=true; throw e; }
+}
 function _ocrTry_(blob, retriesLeft){
   try{
     var tmp=Drive.Files.insert({title:'TMP_'+Utilities.getUuid(),mimeType:'application/pdf'},blob,{ocr:true,ocrLanguage:'th'});
@@ -1366,7 +1370,11 @@ function _importPosOneDate_(iso, batch){
   loadDaily_().forEach(function(x){ if(x.date===dd.key) prev=x; });   // ของเดิมของวันนี้ (ถ้ามี)
   var ocrOpt_=function(att1, label){
     if(!att1) return {text:'', err:''};
-    try{ return {text:pdfToText_(att1.copyBlob()), err:''}; }
+    try{
+      var tx=pdfToText_(att1.copyBlob());
+      if(!String(tx||'').trim()) throw new Error('OCR คืนข้อความว่าง');   // ว่าง = อ่านไม่ออก ไม่ใช่ "ไม่มีรายการ"
+      return {text:tx, err:''};
+    }
     catch(e){ Logger.log('   ⚠️ อ่าน '+label+' ไม่ได้: '+e); return {text:'', err:String(e)}; }
   };
   var pr=ocrOpt_(att.pay,'PayoutReport'), br=ocrOpt_(att.bal,'BalanceCashDrawer');
@@ -1381,17 +1389,27 @@ function _importPosOneDate_(iso, batch){
   var rangeWarn = _rangeWarn_(bt) || payoutRangeIssue;
   // บิล/ลูกหนี้ มาจากไฟล์ 'แยกตามลูกค้า' — ของเดิมเป็น catch(e){} เปล่าๆ + ไม่เตือนตอนไฟล์หาย
   // ทำให้ 'บิล 0' แยกไม่ออกว่า (ก) ไม่มีบิลจริง (ข) ไม่มีไฟล์ในเมล (ค) OCR พัง → ต้องบอกให้รู้
+  // ocr_fail = ใบที่ "มีไฟล์แต่อ่านไม่สำเร็จ และไม่มีค่าเดิมที่เชื่อได้" → ตัวซ่อมใช้หาวันที่ต้องลองใหม่
+  // เคสจริง 2 ธ.ค. 69: 18/11 ชนโควตา OCR → ค่าใช้จ่ายถูกลงเป็น 0 ทั้งที่จริง 55,938.5
+  var prevFail=(prev&&prev.ocr_fail)||[], ocrFail=[];
   var bills=0, credit=[], custWarn='';
   if(!att.cust) custWarn='  ⚠️ ไม่มีไฟล์ SalesSummaryReportByCustomer → บิล/ลูกหนี้ = 0 (ไม่ใช่ว่าไม่มีจริง)';
   else{
     var cr=ocrOpt_(att.cust,'SalesSummaryReportByCustomer');
     if(cr.text){ try{ bills=parseBills_(cr.text); credit=parseCustomerCredit_(cr.text); }
                  catch(e){ custWarn='  ⚠️ แกะบิล/ลูกหนี้ไม่ออก ('+e+') → 0'; } }
-    else if(prev){ bills=prev.bills||0; credit=prev.credit||[]; custWarn='  ♻️ อ่านใบลูกค้าไม่ได้ → คงบิล/ลูกหนี้เดิมไว้'; }
-    else custWarn='  ⚠️ อ่านใบลูกค้าไม่ได้ → บิล/ลูกหนี้ = 0';
+    else if(prev && prevFail.indexOf('cust')<0 && (prev.bills||(prev.credit||[]).length)){ bills=prev.bills||0; credit=prev.credit||[]; custWarn='  ♻️ อ่านใบลูกค้าไม่ได้ → คงบิล/ลูกหนี้เดิมไว้'; }
+    else { bills=null; credit=null; ocrFail.push('cust'); custWarn='  ⚠️ มีใบลูกค้าแต่อ่านไม่สำเร็จ → บิล/ลูกหนี้ = ไม่ทราบ (จะลองใหม่)'; }
   }
   // อ่านไม่ได้ (err) → คงของเดิมไว้ · ไม่มีไฟล์จริงๆ → ว่างตามจริง
-  var keepE = (pr.err && prev) ? prev.expenses : [];
+  // ค่าเดิมที่เป็น [] เชื่อไม่ได้ (โค้ดเก่าลง [] ตอนอ่านไม่ออก) → ไม่ทราบ (null) ห้ามเป็น 0
+  var keepE = [];
+  if(pr.err){
+    var payKnown = prev && prevFail.indexOf('pay')<0 &&
+                   (prev.expenses===null || (Array.isArray(prev.expenses) && prev.expenses.length>0));
+    if(payKnown) keepE=prev.expenses; else { keepE=null; ocrFail.push('pay'); }
+  }
+  if(br.err && !(prev && Object.keys(prev.payments||{}).length)) ocrFail.push('bal');
   var keepP = (br.err && prev) ? prev.payments : {};
   var keepZ = (br.err && prev) ? prev.zones : {};
   // pt มีไฟล์ แต่ครอบมากกว่า 1 วัน → ห้ามใช้ (expenses=null, 'ไม่ทราบ' ไม่ใช่ 'ศูนย์')
@@ -1402,8 +1420,9 @@ function _importPosOneDate_(iso, batch){
     pay_total: bt?parseBalanceTotal_(bt):(prev?prev.pay_total:null),   // ไม่มีใบใหม่ = คงของเดิม (เหมือน keepP)
     menu:parseSaleItems_(st),
     zones:bt?parseBalanceZones_(bt):keepZ, voids:parseVoids_(st), bills:bills, credit:credit};
-  var keptWarn=((pr.err&&prev?'\n   ♻️ ใบ Payout อ่านไม่ได้ → คงค่าใช้จ่ายเดิมไว้ (ไม่ทับด้วยศูนย์)':'')+
-                (br.err&&prev?'\n   ♻️ ใบ Balance อ่านไม่ได้ → คงวิธีชำระ/โซนเดิมไว้':'')+
+  if(ocrFail.length) day.ocr_fail=ocrFail;
+  var keptWarn=((pr.err&&ocrFail.indexOf('pay')<0?'\n   ♻️ ใบ Payout อ่านไม่ได้ → คงค่าใช้จ่ายเดิมไว้ (ไม่ทับด้วยศูนย์)':'')+
+                (br.err&&ocrFail.indexOf('bal')<0?'\n   ♻️ ใบ Balance อ่านไม่ได้ → คงวิธีชำระ/โซนเดิมไว้':'')+
                 (payoutRangeIssue?'\n   ⛔ ค่าใช้จ่ายถูกตั้งเป็น "ไม่ทราบ" (ไม่ใช่ 0) — ดูเหตุผลที่ท้าย log':''));
   var totCheck=day.sales.reduce(function(a,c){return a+(c.amount||0);},0);
   // ⛔ อ่านยอดขายไม่ออกเลย (0) แต่ของเดิมมีตัวเลขอยู่ = ทับแล้วข้อมูลหาย ต้องไม่บันทึก
@@ -1419,9 +1438,11 @@ function _importPosOneDate_(iso, batch){
   // day.expenses เป็น null ได้แล้ว (ใบ Payout ครอบหลายวัน) — .reduce บน null พังทันที ต้องเช็คก่อน
   var totE=Array.isArray(day.expenses)?day.expenses.reduce(function(a,c){return a+c.amount;},0):null;
   Logger.log('✅ กู้วันที่ '+dd.key+' ('+dd.period+') สำเร็จ — ยอดขาย '+totS.toLocaleString()+
-             ' · ค่าใช้จ่าย '+(totE===null?'ไม่ทราบ':totE.toLocaleString())+' · เมนู '+day.menu.length+' รายการ · บิล '+bills+
-             (pt?'':'  ⚠️ ไม่มี PayoutReport ในอีเมลนี้ → ค่าใช้จ่าย = 0')+
-             (bt?'':'  ⚠️ ไม่มี BalanceCashDrawer → ไม่มีวิธีชำระ/โซน')+custWarn+_saleWarn_(st, totS)+
+             ' · ค่าใช้จ่าย '+(totE===null?'ไม่ทราบ':totE.toLocaleString())+' · เมนู '+day.menu.length+' รายการ · บิล '+(bills===null?'ไม่ทราบ':bills)+
+             (pr.err?(ocrFail.indexOf('pay')>=0?'  ⚠️ มี PayoutReport แต่อ่านไม่สำเร็จ → ค่าใช้จ่าย = ไม่ทราบ (จะลองใหม่)':''):
+              (pt?'':'  ⚠️ ไม่มี PayoutReport ในอีเมลนี้ → ค่าใช้จ่าย = 0'))+
+             (br.err?(ocrFail.indexOf('bal')>=0?'  ⚠️ มี BalanceCashDrawer แต่อ่านไม่สำเร็จ → ยังไม่มีวิธีชำระ/โซน (จะลองใหม่)':''):
+              (bt?'':'  ⚠️ ไม่มี BalanceCashDrawer → ไม่มีวิธีชำระ/โซน'))+custWarn+_saleWarn_(st, totS)+
              // อ่านไฟล์ได้แต่แกะตัวเลขไม่ออก = เงียบที่สุด ต้องบอก ไม่งั้น dashboard โชว์ว่างโดยไม่มีใครรู้
              (bt&&!Object.keys(day.payments).length?'\n   ⚠️ มี BalanceCashDrawer แต่แกะ "วิธีชำระ" ไม่ออกเลย (รูปแบบรายงานอาจเปลี่ยน) → รัน debugBalanceOcr() ดูข้อความจริง':'')+
              (bt&&!Object.keys(day.zones).length?'\n   ⚠️ มี BalanceCashDrawer แต่แกะ "โซน" ไม่ออกเลย → รัน debugBalanceOcr() ดูข้อความจริง':'')+
@@ -1813,7 +1834,8 @@ function _incompleteDays_(daily){
     var dt=d.date||''; if(!dt) return;
     var sales=(d.sales||[]).reduce(function(a,c){return a+Number(c.amount||0);},0);
     var hasPay=Object.keys(d.payments||{}).length>0;
-    if(sales>0 && !hasPay){
+    var fail=(d.ocr_fail||[]).length>0;            // มีใบแต่อ่านไม่สำเร็จ = ยังกู้ได้
+    if(sales>0 && (!hasPay || fail)){
       if((tries[dt]||0)>=NOPAY_MAX_TRIES) gaveup.push(dt); else todo.push(dt);
     }
   });
@@ -1830,15 +1852,18 @@ function _fillIncompleteDays_(){
                ' — ใบ BalanceCashDrawer ของวันนั้นน่าจะไม่มีในเมล ต้องใช้ตาคน (QA ยังถือรายการไว้)');
   if(!inc.todo.length) return {done:0, still:[], gaveup:inc.gaveup};
 
-  Logger.log('🔎 วันที่ "มีแต่ยอดขาย ไม่มีวิธีชำระ" '+inc.todo.length+' วัน → '+inc.todo.join(', '));
+  Logger.log('🔎 วันที่ข้อมูลไม่ครบ (ไม่มีวิธีชำระ หรืออ่านใบไม่สำเร็จ) '+inc.todo.length+' วัน → '+inc.todo.join(', '));
   var tries=_nopayTries_(), done=0;
   for(var i=0;i<inc.todo.length;i++){
     var iso=inc.todo[i];
     if(_waitBudgetLeft_() < 60){ Logger.log('   ⏳ เวลารันใกล้ครบ 6 นาที — หยุดก่อน กดซ้ำได้'); break; }
     tries[iso]=(tries[iso]||0)+1;
     Logger.log('───── กู้วันที่มาไม่ครบ '+iso+' (ครั้งที่ '+tries[iso]+'/'+NOPAY_MAX_TRIES+') ─────');
+    // ชนโควตา OCR = ของ Google ไม่ใช่ใบเสีย → ไม่นับเป็นครั้งที่พยายาม ไม่งั้นครบ 3 แล้วเลิกทั้งที่ใบอยู่ในเมล
+    _OCR_QUOTA_HIT_=false;
     try { _importPosOneDate_(iso, inc.todo); }
     catch(e){ Logger.log('❌ '+iso+' พัง: '+e); }
+    if(_OCR_QUOTA_HIT_){ tries[iso]--; if(!tries[iso]) delete tries[iso]; Logger.log('   ↩️ ชนโควตา OCR — ไม่นับครั้งนี้'); }
   }
   _nopaySetTries_(tries);
 
@@ -2544,7 +2569,7 @@ function dailyRepair(){
   }
   var why=[];
   if(left.length) why.push('ขาดข้อมูล POS '+left.length+' วัน: '+left.join(', '));
-  if(inc1.still.length) why.push('วันที่มีแต่ยอดขาย ไม่มีวิธีชำระ '+inc1.still.length+' วัน: '+inc1.still.join(', '));
+  if(inc1.still.length) why.push('วันที่ข้อมูลไม่ครบ (ไม่มีวิธีชำระ หรืออ่านใบไม่สำเร็จ) '+inc1.still.length+' วัน: '+inc1.still.join(', '));
   throw new Error(why.join(' · ') +
                   ' — เปิด Apps Script > การดำเนินการ ดู log ว่าติดอะไร ' +
                   '(ถ้าเป็นวันร้านหยุด ให้ใส่ใน CLOSED_DAYS)');
@@ -2620,6 +2645,9 @@ function qaFindings_(daily, months){
       if(Number(pm[k]||0)<0) add('แดง','PAY_NEG',dt,'ช่อง "'+k+'" ติดลบ ('+pm[k]+') — ช่อง "รับ" ติดลบไม่ได้');
     });
 
+    if((d.ocr_fail||[]).length)
+      add((_qaGaveUpSet_||{})[dt]===true?'เหลือง':'แดง','OCR_FAIL',dt,
+          'มีใบในเมลแต่อ่านไม่สำเร็จ ('+d.ocr_fail.join(', ')+') → ตัวเลขส่วนนั้นคือ "ไม่ทราบ" ไม่ใช่ 0');
     if(!keys.length){
       // ยอดขายรู้แล้วแต่ไม่มีวิธีชำระ → action=posday คืน day:null → บอทบอก "ไม่มียอด POS"
       // ทั้งที่ยอดขายอยู่ในระบบแล้ว (อาการเดียวกับเคส 9/10 ที่เจ้าของแจ้ง)
