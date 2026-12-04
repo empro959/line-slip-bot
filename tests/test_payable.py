@@ -6370,3 +6370,207 @@ class TestBillVendorCheck(PayableTestCase):
         today = datetime.now(app.TZ).date()
         self.assertIn(f"บิล {today.day:02d}/{today.month:02d} 2,752", msg,
                       "ต้องเติมวัน/เดือนและยอดให้ครบ พิมพ์ตามได้ทันที\n" + msg)
+
+
+class TestVagueTimeQuestion(unittest.TestCase):
+    """ลูกค้าบอก 'เย็นนี้' แล้วบอทถาม 'กี่โมงครับ?' ลอยๆ — เหมือนไม่ได้ฟัง
+
+    🔴 เคสจริง 30/11/2569:
+      'จองโต๊ะ A11 / เย็นนี้ / คุณปั้น. 4ที่'
+      → 'รับจองแล้วครับ ... 1) กี่โมงครับ?'
+
+    ⚖️ **ไม่เดาเวลาให้** — 'เย็น' กว้าง 17:00-20:00 เดาผิด = โต๊ะถูกกันผิดเวลา
+       และพนักงานเห็นเป็นเวลาที่ยืนยันแล้ว แยกไม่ออกว่าบอทเดาหรือลูกค้าบอก
+       → ถามเจาะในช่วงที่เขาบอกมา พร้อมตัวเลือกให้ตอบสั้นๆ แทน"""
+
+    def test_the_real_case_asks_within_the_window(self):
+        q = app._resv_ask_time("จองโต๊ะ A11\nเย็นนี้\nคุณปั้น. 4ที่")
+
+        self.assertIn("เย็น", q, "ต้องอ้างคำที่ลูกค้าใช้ ไม่ใช่ถามลอยๆ")
+        self.assertIn("17:00", q)
+        self.assertIn("19:00", q)
+        self.assertNotEqual(q, app._RESV_ASK["time"])
+
+    def test_each_window_offers_its_own_hours(self):
+        for word, must in (("บ่าย", "14:00"), ("ค่ำ", "20:00"), ("ดึก", "22:00"),
+                           ("กลางวัน", "12:00"), ("หัวค่ำ", "19:00")):
+            with self.subTest(word=word):
+                q = app._resv_ask_time(f"จองโต๊ะ {word}นี้ 4 คน")
+                self.assertIn(must, q, q)
+
+    def test_specific_window_wins_over_the_broader_one(self):
+        """'เที่ยงวัน' ต้องไม่ตกไปเข้าเงื่อนไขของคำที่กว้างกว่า"""
+        self.assertIn("12:00", app._resv_ask_time("จองเที่ยงวันนี้"))
+        self.assertIn("11:30", app._resv_ask_time("จองเที่ยงวันนี้"))
+
+    def test_no_vague_word_keeps_the_plain_question(self):
+        """ไม่ได้บอกช่วงมา = ถามแบบเดิม ห้ามเดาช่วงให้เอง"""
+        for t in ("จองโต๊ะ A11 คุณปั้น 4 ที่", "จองพรุ่งนี้ 4 คน", "", None):
+            with self.subTest(t=t):
+                self.assertEqual(app._resv_ask_time(t), app._RESV_ASK["time"])
+
+    def test_question_never_states_a_time_as_decided(self):
+        """🔴 หัวใจ — คำถามต้องเป็นคำถาม ห้ามมีข้อความที่อ่านแล้วนึกว่าบอทลงเวลาให้แล้ว"""
+        q = app._resv_ask_time("เย็นนี้")
+
+        self.assertTrue(q.rstrip().endswith(")") or q.rstrip().endswith("?"), q)
+        self.assertIn("?", q, "ต้องยังเป็นคำถาม")
+        for decided in ("บันทึก", "ลงเวลา", "เรียบร้อย", "ยืนยัน"):
+            self.assertNotIn(decided, q, f"ห้ามมีคำว่า '{decided}' ในคำถาม")
+
+
+class TestVagueTimeFilled(unittest.TestCase):
+    """'เย็น' = 17:00 ตามที่เจ้าของนิยาม (30 พ.ย. 69: "เย็นนี้ต้องหมายถึงตั้งแต่ 5 โมงไป")
+
+    ⚖️ ที่ยอมเติมเพราะ **เจ้าของนิยามให้แล้ว** ไม่ใช่บอทเดาเอง
+       คำที่ยังไม่มีนิยาม (บ่าย/ค่ำ/ดึก) ยังต้องถาม — ห้ามเติมตามความรู้สึก
+    🔴 แต่ยังต้องบันทึก 'ที่มา' ไว้เสมอ พนักงานต้องแยกออกว่า 17:00 มาจากปากลูกค้า
+       หรือมาจากการตีความคำว่า 'เย็น'"""
+
+    def test_the_real_case_fills_17_00(self):
+        info = {}
+        word, hhmm = app._resv_fill_vague_time(info, "จองโต๊ะ A11\nเย็นนี้\nคุณปั้น. 4ที่")
+
+        self.assertEqual((word, hhmm), ("เย็น", "17:00"))
+        self.assertEqual(info["time_hhmm"], "17:00")
+
+    def test_it_is_an_open_arrival_not_a_fixed_slot(self):
+        """🔴 หัวใจ — 'เย็น' = เข้าได้ตั้งแต่ 17:00 เป็นต้นไป ไม่ใช่นัดตรง 17:00
+
+        เจ้าของอธิบาย 30 พ.ย. 69: พนักงานกะกลางคืนเข้า 16:00 · 17:00 พร้อมบริการ
+        ถ้าเขียนเป็น '17:00' เฉยๆ พนักงานจะนึกว่านัดเป๊ะ แล้วไปคิดว่าลูกค้าไม่มา"""
+        info = {"resv_date": datetime.now(app.TZ).date().isoformat()}
+        app._resv_fill_vague_time(info, "เย็นนี้")
+
+        self.assertIn("เป็นต้นไป", info["datetime"])
+        self.assertIn("เป็นต้นไป", app._resv_when_label(info))
+        self.assertIn("เป็นต้นไป", info["note"])
+
+    def test_provenance_is_recorded_in_the_note(self):
+        """การ์ดต้องบอกว่าเวลานี้มาจากนิยามของร้าน ไม่ใช่ลูกค้าบอกมาตรงๆ"""
+        info = {}
+        app._resv_fill_vague_time(info, "เย็นนี้")
+
+        self.assertIn("เย็น", info["note"])
+        self.assertIn("17:00", info["note"])
+        self.assertIn("🕗 เวลา", app._resv_detail_lines(
+            {"customer": "คุณปั้น", "resv_date": datetime.now(app.TZ).date().isoformat(),
+             "note": info["note"]}))
+        self.assertIn(info["note"], app._resv_detail_lines({"note": info["note"]}))
+
+    def test_existing_note_is_not_thrown_away(self):
+        info = {"note": "นั่งริมหน้าต่าง"}
+        app._resv_fill_vague_time(info, "เย็นนี้")
+
+        self.assertIn("นั่งริมหน้าต่าง", info["note"])
+        self.assertIn("17:00", info["note"])
+
+    def test_explicit_time_always_wins(self):
+        """ลูกค้าบอกเวลาชัดมาแล้ว ห้ามทับด้วยค่าที่ตีความ"""
+        info = {"time_hhmm": "19:30"}
+        word, _ = app._resv_fill_vague_time(info, "เย็นนี้ 1 ทุ่มครึ่ง")
+
+        self.assertEqual(word, "")
+        self.assertEqual(info["time_hhmm"], "19:30")
+        self.assertIsNone(info.get("note"))
+
+    def test_undefined_words_are_still_asked(self):
+        """บ่าย/ค่ำ/ดึก เจ้าของยังไม่ได้นิยาม → ห้ามเติมเอง ต้องถามต่อ"""
+        for t in ("มาบ่ายๆ", "ค่ำนี้", "ดึกหน่อย", "เที่ยงวันนี้", "กลางวันนี้"):
+            with self.subTest(t=t):
+                info = {}
+                self.assertEqual(app._resv_fill_vague_time(info, t), ("", ""), t)
+                self.assertIsNone(info.get("time_hhmm"), t)
+                self.assertIn("ประมาณกี่โมงครับ", app._resv_ask_time(t))
+
+    def test_no_time_word_at_all_changes_nothing(self):
+        info = {}
+        self.assertEqual(app._resv_fill_vague_time(info, "จองโต๊ะ A11 คุณปั้น 4 ที่"), ("", ""))
+        self.assertEqual(info, {})
+
+    def test_filled_time_is_inside_opening_hours(self):
+        """เวลาที่เติมต้องไม่ไปโดนด่าน 'นอกเวลาเปิดร้าน' (11:00–00:00)"""
+        info = {}
+        app._resv_fill_vague_time(info, "เย็นนี้")
+
+        self.assertTrue(app._within_open_hours(app._parse_hhmm(info["time_hhmm"])),
+                        "17:00 ต้องอยู่ในเวลาเปิดร้าน")
+
+
+class TestDecidedTimeReachesTheCard(unittest.TestCase):
+    """🪤 เวลาที่ 'ตัดสินได้ทีหลัง' ต้องโผล่บนการ์ด ไม่ใช่รู้แล้วแต่ไม่แสดง
+
+    _resv_when_label อ่านเวลาจากสตริง resv_datetime/datetime เท่านั้น
+    แต่เส้น walk-in ('กำลังมา') และเส้นคำบอกช่วง ('เย็นนี้') ตั้งแค่ time_hhmm
+    → การ์ดขึ้นแค่ 'วันนี้ (30/11)' ทั้งที่ระบบรู้เวลาแล้ว (บั๊กที่มีอยู่เดิม)"""
+
+    def setUp(self):
+        self.today = datetime.now(app.TZ).date().isoformat()
+        with app._db() as conn:
+            conn.execute("DELETE FROM reservations")
+
+    def tearDown(self):
+        with app._db() as conn:
+            conn.execute("DELETE FROM reservations")
+
+    def test_vague_time_shows_on_the_card(self):
+        info = {"customer": "คุณปั้น", "resv_date": self.today}
+        app._resv_fill_vague_time(info, "เย็นนี้")
+
+        self.assertIn("17:00", app._resv_when_label(info))
+
+    def test_open_arrival_survives_to_the_summary_line(self):
+        """🔴 การ์ดสรุปไม่โชว์ช่องหมายเหตุ → ป้าย 'เป็นต้นไป' ต้องอยู่ในบรรทัดเวลา"""
+        info = {"customer": "คุณปั้น", "people": "4 ท่าน", "table": "A11",
+                "resv_date": self.today}
+        app._resv_fill_vague_time(info, "เย็นนี้")
+        rid = app.save_reservation("G", "พนักงาน", info, "จองโต๊ะ A11 เย็นนี้", "G")
+
+        with app._db() as conn:
+            row = dict(conn.execute("SELECT * FROM reservations WHERE id=?", (rid,)).fetchone())
+
+        self.assertIn("เป็นต้นไป", app._resv_line(row), app._resv_line(row))
+
+    def test_a_real_appointment_has_no_open_suffix(self):
+        """ลูกค้านัดเวลาแน่นอน ต้องไม่ติดป้าย 'เป็นต้นไป' — คนละความหมาย"""
+        info = {"customer": "คุณบี", "resv_date": self.today,
+                "datetime": "วันนี้ 19:30", "time_hhmm": "19:30"}
+
+        self.assertNotIn("เป็นต้นไป", app._resv_when_label(info))
+
+    def test_walkin_time_shows_on_the_card(self):
+        """เส้น walk-in ก็ตั้งแค่ time_hhmm เหมือนกัน — ต้องโชว์ด้วย"""
+        info = {"customer": "คุณเอ", "resv_date": self.today, "time_hhmm": "20:45"}
+
+        self.assertIn("20:45", app._resv_when_label(info))
+
+    def test_time_survives_the_round_trip_through_db(self):
+        """🔴 สำคัญสุด — อ่านกลับจาก DB แล้วเวลาต้องยังอยู่ (DB ไม่มีคอลัมน์ time_hhmm)"""
+        info = {"customer": "คุณปั้น", "people": "4 ท่าน", "table": "A11",
+                "resv_date": self.today}
+        app._resv_fill_vague_time(info, "เย็นนี้")
+        rid = app.save_reservation("G", "พนักงาน", info, "จองโต๊ะ A11 เย็นนี้", "G")
+
+        with app._db() as conn:
+            row = dict(conn.execute("SELECT * FROM reservations WHERE id=?", (rid,)).fetchone())
+
+        self.assertIn("17:00", row["resv_datetime"] or "", row)
+        self.assertIn("17:00", app._resv_when_label(row))
+        self.assertIn("เย็น", row["note"] or "", "ที่มาของเวลาต้องติดไปกับแถวด้วย")
+
+    def test_explicit_datetime_is_not_doubled(self):
+        """AI ให้สตริงที่มีเวลามาอยู่แล้ว → ห้ามต่อเวลาซ้ำเข้าไปอีก"""
+        info = {"customer": "คุณบี", "resv_date": self.today,
+                "datetime": "วันนี้ 19:30", "time_hhmm": "19:30"}
+        rid = app.save_reservation("G", "พนักงาน", info, "จอง 19:30", "G")
+
+        with app._db() as conn:
+            row = conn.execute("SELECT resv_datetime FROM reservations WHERE id=?", (rid,)).fetchone()
+
+        self.assertEqual(row["resv_datetime"].count("19:30"), 1, row["resv_datetime"])
+
+    def test_save_does_not_mutate_the_callers_dict(self):
+        info = {"customer": "คุณซี", "resv_date": self.today, "time_hhmm": "18:00"}
+        app.save_reservation("G", "พนักงาน", info, "จอง", "G")
+
+        self.assertIsNone(info.get("datetime"), "ห้ามแก้ dict ของผู้เรียก")

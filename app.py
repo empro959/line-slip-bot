@@ -2524,7 +2524,15 @@ def _resv_when_label(r: dict) -> str:
     raw = r.get("resv_datetime") or r.get("datetime") or ""
     rd  = r.get("resv_date")
     m   = re.search(r"(\d{1,2})[:.](\d{2})", raw)
+    # 🪤 เวลาที่ 'ตัดสินได้ทีหลัง' (walk-in 'กำลังมา' / คำบอกช่วงอย่าง 'เย็น') อยู่ใน time_hhmm
+    #    ไม่ได้อยู่ในสตริง datetime → ของเดิมการ์ดขึ้นแค่ 'วันนี้ (30/11)' ทั้งที่ระบบรู้เวลาแล้ว
+    if not m:
+        m = re.search(r"(\d{1,2})[:.](\d{2})", str(r.get("time_hhmm") or ""))
     tm  = f"{int(m.group(1)):02d}:{m.group(2)}" if m else None
+    # 'เข้าได้ตั้งแต่ X เป็นต้นไป' ต่างจาก 'นัด X' — ป้ายนี้ต้องรอดมาถึงบรรทัดสรุปด้วย
+    # ไม่งั้นพนักงานอ่านการ์ดสรุปแล้วนึกว่านัดเป๊ะ (การ์ดสรุปไม่ได้โชว์ช่องหมายเหตุ)
+    if tm and _RESV_OPEN_SUFFIX in raw:
+        tm = f"{tm} {_RESV_OPEN_SUFFIX}"
     if not _valid_ymd(rd):
         return raw   # ไม่มีวันชัด → ใช้ของเดิม
     try:
@@ -5286,6 +5294,61 @@ _RESV_ASK = {
     "time":     "กี่โมงครับ?",
     "table":    "นั่งโซนไหนครับ?",
 }
+# ลูกค้าบอกช่วงเวลากว้างๆ ('เย็นนี้') — พอรู้ว่าควรเสนอช่วงไหน แต่ยังไม่พอใช้เป็นเวลาจอง
+# ⚖️ **ห้ามเดาเป็นเวลาจริง** — 'เย็น' กว้างตั้งแต่ 17:00 ถึง 20:00 เดาผิด = โต๊ะถูกกันผิดเวลา
+#    และที่แย่กว่านั้นคือพนักงานเห็นเป็น 'เวลาที่ยืนยันแล้ว' แยกไม่ออกว่าบอทเดาหรือลูกค้าบอก
+#    (กติกาเดียวกับ §3.57/§3.64: ไม่รู้ ≠ เดา · ของที่เดามาต้องไม่หน้าตาเหมือนของจริง)
+# ⚖️ แต่ถาม 'กี่โมงครับ?' ลอยๆ ก็เหมือนไม่ได้ฟังที่เขาพูด → ถามเจาะในช่วงที่เขาบอกมา
+#    พร้อมตัวเลือกให้กดตอบสั้นๆ (เคสจริง 30/11/2569: ลูกค้าบอก 'เย็นนี้' แล้วบอทถาม 'กี่โมงครับ?')
+# ช่องที่ 3 = เวลาที่ 'ร้านนิยามไว้ชัด' → ลงให้เลยไม่ต้องถาม · None = ยังต้องถาม
+# 📌 เจ้าของอธิบาย 30 พ.ย. 69: พนักงานกะกลางคืนเข้า 16:00 · 17:00 พร้อมบริการ
+#    "เย็นนี้" ของลูกค้าจึงแปลว่า **เข้าได้ตั้งแต่ 17:00 เป็นต้นไป** ไม่ใช่นัดตรง 17:00
+#    → ต้องเขียนว่า 'เป็นต้นไป' ด้วย ไม่งั้นพนักงานนึกว่านัดเป๊ะ แล้วไปคิดว่าลูกค้าไม่มา
+#    คำอื่นยังไม่ได้นิยาม จึงยังถามอยู่ — ห้ามเดาแทนเจ้าของ
+_RESV_OPEN_SUFFIX = "เป็นต้นไป"
+_RESV_VAGUE_TIME = (
+    ("เที่ยงวัน", "11:30 / 12:00 / 12:30", None),   # ต้องมาก่อน 'เที่ยง' ที่เป็นเวลาชัดอยู่แล้ว
+    ("กลางวัน",   "11:00 / 12:00 / 13:00", None),
+    ("บ่าย",      "13:00 / 14:00 / 15:00", None),
+    ("เย็น",      "17:00 / 18:00 / 19:00", "17:00"),
+    ("หัวค่ำ",    "18:00 / 19:00 / 20:00", None),
+    ("ค่ำ",       "19:00 / 20:00 / 21:00", None),
+    ("ดึก",       "21:00 / 22:00 / 23:00", None),
+)
+
+
+def _resv_fill_vague_time(info: dict, text: str) -> tuple:
+    """เติมเวลาจากคำบอกช่วงที่ร้านนิยามไว้ชัด — คืน (คำที่ใช้, เวลา) ถ้าเติม, ('', '') ถ้าไม่
+
+    ⚖️ ที่ยอมเติมเพราะ **เจ้าของนิยามให้แล้ว** ว่า 'เย็น' = 17:00 เป็นต้นไป ไม่ใช่บอทเดาเอง
+       คำที่ยังไม่มีนิยาม (บ่าย/ค่ำ/ดึก) ยังต้องถาม — ห้ามเติมตามความรู้สึก
+    🔴 ต้องเป็น 'เป็นต้นไป' ไม่ใช่เวลานัดเป๊ะ — ลูกค้าเข้าได้ตั้งแต่ร้านพร้อมบริการ
+       ถ้าเขียนเป็น '17:00' เฉยๆ พนักงานจะนึกว่านัดตรงเวลา แล้วไปคิดว่าลูกค้าไม่มา
+    🔴 บันทึก 'ที่มา' ลงหมายเหตุเสมอ — ให้แยกออกว่าเวลานี้มาจากปากลูกค้าหรือจากนิยามของร้าน"""
+    if info.get("time_hhmm"):
+        return "", ""
+    t = str(text or "")
+    for word, _opts, hhmm in _RESV_VAGUE_TIME:
+        if hhmm and word in t:
+            info["time_hhmm"] = hhmm
+            # เขียนลง datetime ด้วย เพราะนี่คือช่องที่การ์ด/สรุปอ่าน (และรอดไปถึง DB)
+            info["datetime"] = f"{hhmm} {_RESV_OPEN_SUFFIX}"
+            tag = f"ลูกค้าบอก '{word}' — เข้าได้ตั้งแต่ {hhmm} น. {_RESV_OPEN_SUFFIX}"
+            old = str(info.get("note") or "").strip()
+            info["note"] = f"{old} · {tag}" if old else tag
+            return word, hhmm
+    return "", ""
+
+
+def _resv_ask_time(text: str) -> str:
+    """คำถามเวลา — ลูกค้าบอกช่วงกว้างมาแล้วให้ถามเจาะในช่วงนั้น ไม่ใช่ถาม 'กี่โมง' ลอยๆ"""
+    t = str(text or "")
+    for word, opts, _hhmm in _RESV_VAGUE_TIME:
+        if word in t:
+            return f"ช่วง{word}ประมาณกี่โมงครับ? ({opts})"
+    return _RESV_ASK["time"]
+
+
 # คำที่แปลว่า "ลูกค้าจะมาเดี๋ยวนี้/เร็วๆ นี้" (walk-in) → ไม่มีเวลาชัด แต่ถือว่าจอง 'ตอนนี้' (เวลาปัจจุบัน วันนี้)
 _RESV_NOW_WORDS = ("ซักครู่", "สักครู่", "กำลังมา", "กำลังจะมา", "กำลังไป", "ใกล้ถึง", "จะถึง",
                    "อีกแป๊บ", "อีกประเดี๋ยว", "เดี๋ยวมา", "เดี๋ยวเข้า", "เดี๋ยวถึง", "เดี๋ยวนี้",
@@ -5464,6 +5527,12 @@ def save_reservation(origin_group_id: str, requested_by: str, info: dict, raw_te
     # ตาข่ายเส้นสุดท้ายก่อนลง DB: วันจองที่ "เป็นไปไม่ได้" ห้ามลง (ดู _sane_resv_date)
     # ถ้าถึงตรงนี้แล้วยังไม่สมเหตุผล = มีเส้นทางที่ข้ามด่านฝั่ง handler มา → เก็บเป็น NULL ดีกว่าเก็บวันผิด
     resv_date = _sane_resv_date(info.get("resv_date"))
+    # เวลาที่ตัดสินได้ทีหลังอยู่ใน time_hhmm แต่คอลัมน์ที่การ์ด/สรุปอ่านคือ resv_datetime
+    # (มาจาก info['datetime']) → ถ้าไม่ต่อให้ เวลาจะหายตอนอ่านกลับจาก DB
+    _dt = str(info.get("datetime") or "").strip()
+    if info.get("time_hhmm") and not re.search(r"\d{1,2}[:.]\d{2}", _dt):
+        info = dict(info)                      # ไม่แก้ dict ของผู้เรียก
+        info["datetime"] = f"{_dt} {info['time_hhmm']}".strip()
     with _db() as conn:
         rid = conn.insert_returning_id(
             "INSERT INTO reservations "
@@ -5811,6 +5880,11 @@ def handle_reservation_text(event, text: str, group_id: str):
             info["resv_date"] = datetime.now(TZ).date().isoformat()
         print(f"[resv] 'ซักครู่/เดี๋ยว/กำลังมา' = จองตอนนี้ → เวลา {info['time_hhmm']} วันนี้", flush=True)
 
+    # 'เย็นนี้' = 17:00 ตามที่เจ้าของนิยาม (30 พ.ย. 69) → ลงให้เลย ไม่ต้องถามซ้ำ
+    _vague_word, _vague_time = _resv_fill_vague_time(info, eff_text)
+    if _vague_word:
+        print(f"[resv] '{_vague_word}' = {_vague_time} (นิยามของร้าน) → ไม่ต้องถามเวลา", flush=True)
+
     is_advance = bool(info.get("is_advance"))
     # กลุ่มไม่ได้เปิดรับจองวันนี้ และไม่ใช่จองล่วงหน้า → ไม่ทำอะไร
     if not in_resv and not is_advance:
@@ -5877,7 +5951,9 @@ def handle_reservation_text(event, text: str, group_id: str):
         if _valid_ymd(info.get("resv_date")): got.append(_resv_when_label({"resv_date": info["resv_date"]}))
         if info.get("time_hhmm"): got.append(f"{info['time_hhmm']} น.")
         if info.get("table"):     got.append(f"โซน {info['table']}")
-        qs = [f"{i+1}) {_RESV_ASK[m]}" for i, m in enumerate(missing)]
+        # ช่องเวลาถามตามคำที่ลูกค้าใช้ ('เย็นนี้' → เสนอ 17:00/18:00/19:00) ช่องอื่นถามตามเดิม
+        qs = [f"{i+1}) " + (_resv_ask_time(eff_text) if m == "time" else _RESV_ASK[m])
+              for i, m in enumerate(missing)]
         body = (("รับจองแล้วครับ " + " · ".join(got) + "\n" if got else "") +
                 ("ขอถามเพิ่มอีก " + ("ข้อเดียว" if len(qs) == 1 else f"{len(qs)} ข้อ") + "ครับ\n") +
                 "\n".join(qs) +
@@ -5922,6 +5998,11 @@ def handle_reservation_text(event, text: str, group_id: str):
     resv_id = save_reservation(group_id, requested_by, info, text, dest)
     detail = _resv_detail_lines(info)
     time_warn += _resv_clash_warn(resv_id)   # โต๊ะชนกับใบอื่นวันเดียวกัน → ต่อท้ายทุกช่องทางที่ตอบ
+    # 🔴 ห้ามเงียบ — เวลาที่ 'ตีความมา' ต้องบอกว่ามาจากไหน พร้อมวิธีแก้ที่พิมพ์ตามได้
+    if _vague_word:
+        time_warn += (f"\n\n🕕 '{_vague_word}' = เข้าได้ตั้งแต่ {_vague_time} น. {_RESV_OPEN_SUFFIX} "
+                      f"(เวลาที่ร้านพร้อมบริการ)\n"
+                      f"   ถ้าลูกค้านัดเวลาแน่นอน พิมพ์:  ยกเลิกจอง {resv_id}  แล้วจองใหม่พร้อมระบุเวลา")
     head = "📅 จองล่วงหน้า" if is_advance else "🔔 จองโต๊ะ"
 
     detail_msg = TextSendMessage(
