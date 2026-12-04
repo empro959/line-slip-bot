@@ -1917,6 +1917,39 @@ class TestFollowupAnswerIsNotSwallowed(unittest.TestCase):
         self.assertEqual(rows[0]["resv_date"], d.isoformat())
         self.assertTrue(self.cards, "ต้องมีการ์ดจองออกไป")
 
+    def test_vague_time_answer_is_not_swallowed(self):
+        """เคสจริง 4 ธ.ค. 69 กลุ่ม Staff 15:33: 'คุณก้อน จองโต๊ะ L4 L5 8 ท่าน' → บอทถาม 'กี่โมงครับ?'
+        → ตอบ 'เย็นนี้' → บอทเงียบสนิท (0 สัญญาณ → _resv_not_an_answer ตัดทิ้งก่อนถึง AI)"""
+        today = datetime.now(app.TZ).date().isoformat()
+        app._resv_draft_set(self.GID, "คุณก้อน จองโต๊ะ L4 L5 8 ท่าน วันนี้", 1, asked=["time"],
+                            last_ask="1) กี่โมงครับ?")
+        seen = []
+        def _fake(t):
+            seen.append(t)
+            return {"is_reservation": True, "is_advance": False, "customer": "ก้อน",
+                    "people": "8 ท่าน", "table": "L4 L5", "time_hhmm": None,
+                    "resv_date": today}
+        app.extract_reservation = _fake
+        self._Ev.message.id = f"mid-{uuid.uuid4().hex}"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            handled = app.handle_reservation_text(self._Ev(), "เย็นนี้", self.GID)
+        self.assertTrue(handled, "ห้ามเงียบ — log: " + buf.getvalue()[-600:])
+        self.assertTrue(seen and "เย็นนี้" in seen[0], "คำตอบต้องถูกต่อกับร่างแล้วส่งให้ AI อ่าน")
+        rows = self._rows()
+        self.assertEqual(len(rows), 1, f"ต้องบันทึกจองได้ (ตอบกลับ: {self.replies})")
+        self.assertIn("17:00", rows[0]["resv_datetime"] or "")
+        self.assertIn("เป็นต้นไป", rows[0]["resv_datetime"] or "")
+
+    def test_vague_time_words_count_as_answer(self):
+        for t in ("เย็นนี้", "ตอนเย็น", "เย็นๆ", "บ่ายนี้", "หัวค่ำ", "ค่ำนี้", "ดึกๆ"):
+            self.assertFalse(app._resv_not_an_answer({"asked": ["time"]}, t), t)
+
+    def test_cold_words_are_not_time(self):
+        """ทิศกลับ: 'เย็น' ที่ไม่ใช่เวลา ห้ามนับเป็นสัญญาณจอง"""
+        for t in ("ขอน้ำเย็นด้วย", "ตู้เย็นเสีย", "ใจเย็นๆ", "เย็นชาจัง"):
+            self.assertEqual(app._resv_signal_hits(t), 0, t)
+
 
 class TestResvTableNumberNotADate(unittest.TestCase):
     """🪤 เคสจริง 26/10/69 จอง #109 — เจ้าของทักว่า "ลงวันที่ผิด" (ผิดไป 11 วัน)
