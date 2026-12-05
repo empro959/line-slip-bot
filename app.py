@@ -7170,6 +7170,133 @@ def build_group_registry(max_groups: int = 40, with_names: bool = True) -> str:
     return text
 
 
+# ── ย้ายกลุ่ม: id เก่า → id ใหม่ (ขั้น 4 ของ §3.60 ย้าย OA ไปบัญชีไส้ย่าง) ─────────────
+# 🔴 ทำไมต้องมี: OA ใหม่คนละ provider = group id ใหม่หมด แต่ข้อมูลเงิน (สลิป/หนี้/บิลโต๊ะ/จอง)
+#    ผูกกับ id เก่า → ไม่ย้าย = รายงาน/สรุปหนี้ของกลุ่มเดิมเริ่มจาก 0 เหมือนไม่เคยมีข้อมูล
+# ⚖️ กติกา: ดูก่อนเสมอ (พิมพ์ครั้งแรกไม่แตะอะไร) · ย้ายจริงต้องพิมพ์ 'ยืนยัน' ต่อท้าย
+#    · ย้ายทั้งหมดใน transaction เดียว พลาดตรงไหน = ยกเลิกทั้งก้อน ไม่มีครึ่งๆ กลางๆ
+#    · เจอค่าใน meta ที่ไม่รู้จัก หรือกลุ่มใหม่มีค่าเงินของตัวเองอยู่แล้ว = หยุด ห้ามเดาว่าจะเอาค่าไหน
+_GROUP_ID_RE = re.compile(r"^[CR][0-9a-f]{32}$")
+
+# meta ที่ 'เป็นของกลุ่ม' ต้องย้ายตามไป (ค่าเงินยกมา/ยอดสะสม/การตั้งค่าเปิด-ปิด)
+_GROUP_META_MOVE = ("payable_opening", "dining_balance", "payablepend", "slipoff", "noreport")
+# meta ชั่วคราว/สถานะของบอทตัวเก่า — ไม่ย้าย
+#   left = 'บอทเก่าโดนเตะ' ย้ายไป = กลุ่มใหม่ถูกมาร์คว่าบอทไม่อยู่ → เลิกส่งรายงานเงียบๆ
+_GROUP_META_SKIP = ("left", "resvdraft", "resvbuf", "sent", "msgonce", "paydel")
+
+
+def _group_meta_keys(old: str):
+    """meta ทุกตัวที่มี id เก่าเป็นท่อนหนึ่งของ key — คืน (ต้องย้าย[(key,value,newkey)], ข้าม[key], ไม่รู้จัก[key])"""
+    move, skip, unknown = [], [], []
+    with _db() as conn:
+        rows = conn.execute("SELECT key, value FROM meta WHERE key LIKE ?", (f"%{old}%",)).fetchall()
+    for r in rows:
+        key, val = r["key"], r["value"]
+        parts = key.split(":")
+        if old not in parts[1:]:
+            continue                      # id เก่าเป็นแค่ส่วนหนึ่งของคำอื่น ไม่ใช่ท่อนของ key
+        if parts[0] in _GROUP_META_SKIP:
+            skip.append(key)
+        elif parts[0] in _GROUP_META_MOVE:
+            move.append((key, val, None))
+        else:
+            unknown.append(key)
+    return move, skip, unknown
+
+
+def _group_move_plan(old: str, new: str) -> dict:
+    """ดูว่าจะย้ายอะไรบ้าง — ไม่แตะข้อมูล · errors ไม่ว่าง = ห้ามย้าย"""
+    errors = []
+    if not _GROUP_ID_RE.match(old or "") or not _GROUP_ID_RE.match(new or ""):
+        errors.append("id ต้องเป็นรูปแบบ C + เลขฐาน16 32 ตัว (ก๊อปจาก 'ทะเบียนกลุ่ม' / 'groupid')")
+        return {"errors": errors, "tables": [], "meta": [], "skip": [], "env": []}
+    if old == new:
+        errors.append("id เก่ากับใหม่เป็นตัวเดียวกัน")
+    tables = []
+    for label, table, col in _GROUP_ID_TABLES:
+        # แยก connection ต่อตาราง — Postgres: คำสั่งที่ error ทำให้ทั้ง transaction ใช้ต่อไม่ได้
+        try:
+            with _db() as conn:
+                n_old = int(conn.execute(f"SELECT COUNT(*) c FROM {table} WHERE {col}=?", (old,)).fetchone()["c"] or 0)
+                n_new = int(conn.execute(f"SELECT COUNT(*) c FROM {table} WHERE {col}=?", (new,)).fetchone()["c"] or 0)
+        except Exception as e:
+            # 'ไม่รู้' ≠ 0 — นับไม่ได้ = ไม่รู้ว่ามีข้อมูลค้างไหม → ห้ามย้าย
+            errors.append(f"นับ {label} ({table}) ไม่ได้: {type(e).__name__}")
+            continue
+        tables.append((label, table, col, n_old, n_new))
+    move, skip, unknown = _group_meta_keys(old)
+    if unknown:
+        errors.append("เจอ meta ที่ยังไม่รู้ว่าต้องย้ายไหม: " + ", ".join(unknown[:5])
+                      + " — ต้องเพิ่มใน _GROUP_META_MOVE หรือ _GROUP_META_SKIP ก่อน")
+    meta = []
+    with _db() as conn:
+        for key, val, _ in move:
+            nk = ":".join(new if p == old else p for p in key.split(":"))
+            row = conn.execute("SELECT value FROM meta WHERE key=?", (nk,)).fetchone()
+            cur = row["value"] if row else None
+            # กลุ่มใหม่มีค่าของตัวเองอยู่แล้ว และไม่ตรงกับของเก่า → ไม่รู้ว่าค่าไหนถูก ห้ามทับ
+            if cur not in (None, "") and cur != val:
+                errors.append(f"กลุ่มใหม่มี {nk.split(':')[0]} ของตัวเองแล้ว ({cur}) ไม่ตรงกับของเก่า ({val})")
+            meta.append((key, val, nk))
+    return {"errors": errors, "tables": tables, "meta": meta, "skip": skip,
+            "env": _group_env_hits(old)}
+
+
+def _group_move_text(old: str, new: str, plan: dict, done: bool = False) -> str:
+    head = "✅ ย้ายกลุ่มเรียบร้อย" if done else "🔍 ย้ายกลุ่ม (ดูก่อน — ยังไม่ได้แตะข้อมูล)"
+    out = [head, f"เก่า {old}", f"ใหม่ {new}", "━━━━━━━━━━━━━"]
+    rows = [(l, a, b) for l, _t, _c, a, b in plan["tables"] if a or b]
+    if rows:
+        for l, a, b in rows:
+            out.append(f"• {l}: {a:,} แถว" + (f" (กลุ่มใหม่มีอยู่แล้ว {b:,} → รวมกัน)" if b else ""))
+    else:
+        out.append("• ไม่มีข้อมูลในตารางผูกกับ id เก่า")
+    for key, val, nk in plan["meta"]:
+        out.append(f"• ค่า {key.split(':')[0]} = {val}")
+    if plan["skip"]:
+        out.append(f"• ไม่ย้าย (สถานะชั่วคราวของบอทเก่า): {len(plan['skip'])} ค่า")
+    if plan["env"]:
+        out.append("━━━━━━━━━━━━━\n⚙️ env ที่ต้องแก้เองบน Render (id เก่า → ใหม่):\n" + ", ".join(plan["env"]))
+    if plan["errors"]:
+        out.append("━━━━━━━━━━━━━\n⛔ ย้ายไม่ได้:\n" + "\n".join(f"- {e}" for e in plan["errors"]))
+    elif not done:
+        out.append(f"━━━━━━━━━━━━━\nย้ายจริง พิมพ์:\nย้ายกลุ่ม {old} {new} ยืนยัน")
+    return "\n".join(out)
+
+
+def group_move_execute(old: str, new: str, by: str = "") -> tuple:
+    """ย้ายจริง — คืน (สำเร็จ?, ข้อความ) · ทำทั้งหมดใน transaction เดียว"""
+    plan = _group_move_plan(old, new)
+    if plan["errors"]:
+        return False, _group_move_text(old, new, plan)
+    try:
+        with _db() as conn:
+            for _l, table, col, _a, _b in plan["tables"]:
+                conn.execute(f"UPDATE {table} SET {col}=? WHERE {col}=?", (new, old))
+            for key, val, nk in plan["meta"]:
+                conn.execute("INSERT INTO meta(key,value) VALUES(?,?) "
+                             "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (nk, val))
+                conn.execute("DELETE FROM meta WHERE key=?", (key,))
+            conn.execute("INSERT INTO groups (group_id) VALUES (?) ON CONFLICT DO NOTHING", (new,))
+            conn.execute("DELETE FROM groups WHERE group_id=?", (old,))
+            # ตรวจในก้อนเดียวกัน: ยังเหลือแถวผูก id เก่า = ย้ายไม่ครบ → raise ให้ rollback ทั้งก้อน
+            for _l, table, col, _a, _b in plan["tables"]:
+                left = int(conn.execute(f"SELECT COUNT(*) c FROM {table} WHERE {col}=?", (old,)).fetchone()["c"] or 0)
+                if left:
+                    raise RuntimeError(f"{table}.{col} ยังเหลือ {left} แถว")
+            conn.execute("INSERT INTO meta(key,value) VALUES(?,?) "
+                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                         (f"groupmove:{old}", json.dumps({
+                             "new": new, "by": by, "at": datetime.now(TZ).isoformat(timespec="seconds"),
+                             "rows": {t[1] + "." + t[2]: t[3] for t in plan["tables"] if t[3]},
+                             "meta": [m[0] for m in plan["meta"]]}, ensure_ascii=False)))
+    except Exception as e:
+        print(f"[groupmove] 🔴 ล้ม → rollback ทั้งก้อน {old}→{new}: {e}", flush=True)
+        return False, f"⛔ ย้ายไม่สำเร็จ — ยกเลิกทั้งหมด ข้อมูลยังอยู่ที่ id เก่าครบ\n({type(e).__name__}: {e})"
+    print(f"[groupmove] ✅ {old}→{new} โดย {by}: {plan['tables']} meta={plan['meta']}", flush=True)
+    return True, _group_move_text(old, new, plan, done=True)
+
+
 def build_help(group_id: str) -> str:
     """เมนูคำสั่ง — แสดงเฉพาะหมวดที่กลุ่มนั้นใช้ได้ (สลิป/จอง/บัญชีหนี้)"""
     if group_id in PAYABLE_GROUPS:
@@ -7408,6 +7535,26 @@ def handle_text(event):
                 text="🔒 คำสั่งนี้ใช้ได้เฉพาะแอดมิน"))
             return
         line_bot_api.reply_message(event.reply_token, TextSendMessage(text=build_group_registry()))
+        return
+    # ย้ายกลุ่ม id เก่า → ใหม่ (แอดมินเท่านั้น · ขั้น 4 ของการย้าย OA §3.60)
+    # 'ย้ายกลุ่ม <เก่า> <ใหม่>' = ดูก่อน · ต่อท้าย 'ยืนยัน' = ย้ายจริง
+    if text.startswith("ย้ายกลุ่ม"):
+        uid = getattr(event.source, "user_id", "") or ""
+        if not ADMIN_USER_IDS or uid not in ADMIN_USER_IDS:
+            line_bot_api.reply_message(event.reply_token, TextSendMessage(
+                text="🔒 คำสั่งนี้ใช้ได้เฉพาะแอดมิน"))
+            return
+        parts = text.split()
+        if len(parts) not in (3, 4) or (len(parts) == 4 and parts[3] != "ยืนยัน"):
+            line_bot_api.reply_message(event.reply_token, TextSendMessage(
+                text="วิธีใช้: ย้ายกลุ่ม <id เก่า> <id ใหม่>\n(ดูก่อน แล้วค่อยต่อท้าย 'ยืนยัน' เพื่อย้ายจริง)"))
+            return
+        old, new = parts[1], parts[2]
+        if len(parts) == 4:
+            _ok, msg = group_move_execute(old, new, by=get_display_name(event.source))
+        else:
+            msg = _group_move_text(old, new, _group_move_plan(old, new))
+        line_bot_api.reply_message(event.reply_token, TextSendMessage(text=msg[:4900]))
         return
     # เช็คโควต้า push ที่ใช้ไปเดือนนี้ (แยกราย OA) — ไว้ดูว่าใกล้เต็ม/สลับ OA แล้วหรือยัง
     if _cmd in ("โควต้า", "quota", "โควตา", "push"):
