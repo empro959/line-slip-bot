@@ -6607,3 +6607,110 @@ class TestDecidedTimeReachesTheCard(unittest.TestCase):
         app.save_reservation("G", "พนักงาน", info, "จอง", "G")
 
         self.assertIsNone(info.get("datetime"), "ห้ามแก้ dict ของผู้เรียก")
+
+
+class TestGroupMove(unittest.TestCase):
+    """ย้ายกลุ่ม id เก่า → ใหม่ (ขั้น 4 ของการย้าย OA §3.60) — ข้อมูลเงินห้ามหาย ห้ามครึ่งๆ กลางๆ"""
+
+    OLD = "C" + "a" * 32
+    NEW = "C" + "b" * 32
+
+    def _wipe(self):
+        with app._db() as conn:
+            for _l, t, c in app._GROUP_ID_TABLES:
+                conn.execute(f"DELETE FROM {t} WHERE {c} IN (?,?)", (self.OLD, self.NEW))
+            conn.execute("DELETE FROM groups WHERE group_id IN (?,?)", (self.OLD, self.NEW))
+            conn.execute("DELETE FROM meta WHERE key LIKE ? OR key LIKE ?",
+                         (f"%{self.OLD}%", f"%{self.NEW}%"))
+
+    def setUp(self):
+        self._wipe()
+        app.save_payable_bill(self.OLD, 1500.0, note="รูป", doc_date=_d(1))
+        app.save_payable_bill(self.OLD, 2500.0, note="รูป", doc_date=_d(2))
+        with app._db() as conn:
+            conn.execute("INSERT INTO groups (group_id) VALUES (?) ON CONFLICT DO NOTHING", (self.OLD,))
+            conn.execute("INSERT INTO reservations (origin_group_id, notify_group_id, customer, status) "
+                         "VALUES (?,?,?,?)", (self.OLD, self.OLD, "ก้อน", "PENDING"))
+        app._set_meta(f"payable_opening:{self.OLD}", "12000")
+        app._set_meta(f"left:{self.OLD}", "1")
+
+    def tearDown(self):
+        self._wipe()
+
+    def _count(self, gid):
+        return app._group_row_counts(gid)
+
+    def test_preview_touches_nothing(self):
+        txt = app._group_move_text(self.OLD, self.NEW, app._group_move_plan(self.OLD, self.NEW))
+        self.assertIn("บิลหนี้: 2 แถว", txt)
+        self.assertIn("payable_opening = 12000", txt)
+        self.assertIn("ยืนยัน", txt)
+        self.assertEqual(self._count(self.OLD).get("บิลหนี้"), 2, "ดูก่อนต้องไม่ย้ายอะไร")
+        self.assertEqual(self._count(self.NEW), {})
+
+    def test_execute_moves_money_rows_and_settings(self):
+        ok, txt = app.group_move_execute(self.OLD, self.NEW, by="tester")
+        self.assertTrue(ok, txt)
+        self.assertEqual(self._count(self.OLD), {}, "id เก่าต้องไม่เหลือข้อมูล")
+        new = self._count(self.NEW)
+        self.assertEqual(new.get("บิลหนี้"), 2)
+        self.assertEqual(new.get("จอง(ต้นทาง)"), 1)
+        self.assertEqual(new.get("จอง(ปลายทาง)"), 1)
+        self.assertEqual(app._get_meta(f"payable_opening:{self.NEW}"), "12000", "ยอดยกมาต้องตามไป")
+        self.assertIsNone(app._get_meta(f"payable_opening:{self.OLD}"))
+        with app._db() as conn:
+            g = {r["group_id"] for r in conn.execute("SELECT group_id FROM groups").fetchall()}
+        self.assertIn(self.NEW, g)
+        self.assertNotIn(self.OLD, g)
+        self.assertIn('"new"', app._get_meta(f"groupmove:{self.OLD}") or "", "ต้องมีบันทึกว่าใครย้ายเมื่อไร")
+
+    def test_left_marker_is_not_moved(self):
+        """🔴 'บอทเก่าโดนเตะ' ย้ายไป = กลุ่มใหม่ถูกมาร์คว่าบอทไม่อยู่ → เลิกส่งรายงานเงียบๆ"""
+        app.group_move_execute(self.OLD, self.NEW)
+        self.assertNotEqual(app._get_meta(f"left:{self.NEW}"), "1")
+
+    def test_bad_ids_are_refused(self):
+        for old, new in (("abc", self.NEW), (self.OLD, self.OLD), (self.OLD, "C123")):
+            ok, _ = app.group_move_execute(old, new)
+            self.assertFalse(ok, (old, new))
+        self.assertEqual(self._count(self.OLD).get("บิลหนี้"), 2)
+
+    def test_unknown_meta_key_blocks_move(self):
+        """meta ตัวใหม่ที่ยังไม่ได้ตัดสินว่าย้ายไหม = หยุด ห้ามปล่อยให้หายเงียบ"""
+        app._set_meta(f"newthing:{self.OLD}", "x")
+        ok, txt = app.group_move_execute(self.OLD, self.NEW)
+        self.assertFalse(ok)
+        self.assertIn("newthing", txt)
+        self.assertEqual(self._count(self.OLD).get("บิลหนี้"), 2)
+
+    def test_conflicting_money_value_blocks_move(self):
+        """กลุ่มใหม่มียอดยกมาของตัวเองไม่ตรงกับของเก่า → ไม่รู้ว่าค่าไหนถูก ห้ามทับ"""
+        app._set_meta(f"payable_opening:{self.NEW}", "500")
+        ok, txt = app.group_move_execute(self.OLD, self.NEW)
+        self.assertFalse(ok)
+        self.assertEqual(app._get_meta(f"payable_opening:{self.NEW}"), "500")
+        self.assertEqual(app._get_meta(f"payable_opening:{self.OLD}"), "12000")
+
+    def test_rows_already_in_new_group_are_merged(self):
+        """เชิญบอทใหม่แล้วมีคนส่งบิลก่อนย้าย → รวมกัน ไม่ทิ้งของใคร"""
+        app.save_payable_bill(self.NEW, 99.0, note="รูป", doc_date=_d(0))
+        ok, txt = app.group_move_execute(self.OLD, self.NEW)
+        self.assertTrue(ok, txt)
+        self.assertEqual(self._count(self.NEW).get("บิลหนี้"), 3)
+
+    def test_failure_midway_rolls_back_everything(self):
+        """พลาดกลางทาง = ยกเลิกทั้งก้อน ข้อมูลต้องอยู่ที่ id เก่าครบ ไม่มีครึ่งๆ"""
+        real = app._group_move_plan
+        def bad_plan(o, n):
+            p = real(o, n)
+            p["tables"] = p["tables"] + [("พัง", "no_such_table", "group_id", 1, 0)]
+            return p
+        app._group_move_plan = bad_plan
+        try:
+            ok, txt = app.group_move_execute(self.OLD, self.NEW)
+        finally:
+            app._group_move_plan = real
+        self.assertFalse(ok)
+        self.assertEqual(self._count(self.OLD).get("บิลหนี้"), 2, "ต้อง rollback บิลที่ย้ายไปแล้ว")
+        self.assertEqual(app._get_meta(f"payable_opening:{self.OLD}"), "12000")
+        self.assertEqual(self._count(self.NEW), {})
