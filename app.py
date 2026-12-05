@@ -7077,6 +7077,10 @@ def _group_env_hits(gid: str):
             hits.append(f"{name}(ปลายทาง)")
     if gid in _oa_route:
         hits.append("OA_ROUTE")
+    # 🪤 เคสจริง 5 ธ.ค. 69: Management อยู่ใน LINE_ADMIN_USER_ID ตัวแรก (= ปลายทางแจ้งเตือนระบบ)
+    #    แต่ทะเบียนไม่บอก → ย้าย OA แล้วลืมแก้ = แจ้งเตือนเมมเต็ม/บอทพัง หายเงียบ
+    if gid in ADMIN_USER_IDS:
+        hits.append("LINE_ADMIN_USER_ID")
     return hits
 
 
@@ -7133,6 +7137,7 @@ def build_group_registry(max_groups: int = 40, with_names: bool = True) -> str:
         gids.update(k for k in d if k)
         gids.update(v for v in d.values() if v)
     gids.update(k for k in _oa_route if k)
+    gids.update(x for x in ADMIN_USER_IDS if x.startswith(("C", "R")))   # แอดมินที่เป็นกลุ่ม (ไม่ใช่คน)
 
     if not gids:
         return "📋 ทะเบียนกลุ่ม — ยังไม่มีกลุ่มไหนเลย"

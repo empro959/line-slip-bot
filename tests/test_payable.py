@@ -6714,3 +6714,30 @@ class TestGroupMove(unittest.TestCase):
         self.assertEqual(self._count(self.OLD).get("บิลหนี้"), 2, "ต้อง rollback บิลที่ย้ายไปแล้ว")
         self.assertEqual(app._get_meta(f"payable_opening:{self.OLD}"), "12000")
         self.assertEqual(self._count(self.NEW), {})
+
+
+class TestGroupEnvHitsAdmin(unittest.TestCase):
+    """🪤 เคสจริง 5 ธ.ค. 69: กลุ่ม Management อยู่ใน LINE_ADMIN_USER_ID แต่ทะเบียน/ย้ายกลุ่มไม่บอก
+    → ย้าย OA แล้วลืมแก้ = แจ้งเตือนระบบหายเงียบ"""
+
+    GID = "C" + "d" * 32
+
+    def setUp(self):
+        self._bak = list(app.ADMIN_USER_IDS)
+        app.ADMIN_USER_IDS[:] = [self.GID, "U" + "e" * 32]
+
+    def tearDown(self):
+        app.ADMIN_USER_IDS[:] = self._bak
+
+    def test_admin_group_is_reported_as_env_hit(self):
+        self.assertIn("LINE_ADMIN_USER_ID", app._group_env_hits(self.GID))
+
+    def test_admin_group_appears_in_registry(self):
+        orig = app._group_display_name
+        app._group_display_name = lambda g: "ชื่อ"
+        try:
+            txt = app.build_group_registry()
+        finally:
+            app._group_display_name = orig
+        self.assertIn(self.GID, txt)
+        self.assertNotIn("U" + "e" * 32, txt, "แอดมินที่เป็นคนไม่ใช่กลุ่ม ห้ามโผล่ในทะเบียนกลุ่ม")
