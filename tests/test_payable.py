@@ -6648,6 +6648,23 @@ class TestGroupMove(unittest.TestCase):
         self.assertEqual(self._count(self.OLD).get("บิลหนี้"), 2, "ดูก่อนต้องไม่ย้ายอะไร")
         self.assertEqual(self._count(self.NEW), {})
 
+    def test_execute_rewrites_slip_allow_list(self):
+        """6 ธ.ค. 69: รายชื่อกลุ่มรับสลิป (meta slip_allow ทั้งก้อน · ชนะ env) ต้องเปลี่ยน id ตามด้วย
+        ไม่งั้นกลุ่มที่ย้ายแล้ว 'เช็คสลิป ❌' เงียบ — กลุ่มอื่นในลิสต์ต้องอยู่ครบ"""
+        prev = app._get_meta("slip_allow")
+        app._set_meta("slip_allow", f"Cother,{self.OLD},Cthird")
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                ok, _ = app.group_move_execute(self.OLD, self.NEW, by="test")
+            self.assertTrue(ok)
+            self.assertEqual(app._slip_allow(), ["Cother", self.NEW, "Cthird"])
+            self.assertTrue(app._slip_enabled(self.NEW) or app._slip_off(self.NEW))
+        finally:
+            if prev is None:
+                app._del_meta("slip_allow")
+            else:
+                app._set_meta("slip_allow", prev)
+
     def test_execute_moves_money_rows_and_settings(self):
         ok, txt = app.group_move_execute(self.OLD, self.NEW, by="tester")
         self.assertTrue(ok, txt)

@@ -7402,6 +7402,14 @@ def group_move_execute(old: str, new: str, by: str = "") -> tuple:
                 conn.execute("INSERT INTO meta(key,value) VALUES(?,?) "
                              "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (nk, val))
                 conn.execute("DELETE FROM meta WHERE key=?", (key,))
+            # slip_allow = รายชื่อกลุ่มรับสลิป (ทั้งก้อนในคีย์เดียว · ชนะ env SLIP_GROUPS) — ไม่ใช่ meta ต่อกลุ่ม
+            # 🪤 6 ธ.ค. 69: ลืมแทนตรงนี้ → Staff ย้ายแล้ว 'เช็คสลิป ❌' เงียบ จนพิมพ์ groupid เจอ
+            row = conn.execute("SELECT value FROM meta WHERE key='slip_allow'").fetchone()
+            allow = [g for g in ((row["value"] if row else "") or "").split(",") if g]
+            if old in allow:
+                allow = [new if g == old else g for g in allow]
+                allow = list(dict.fromkeys(allow))   # กันซ้ำถ้ากลุ่มใหม่อยู่ในลิสต์อยู่แล้ว
+                conn.execute("UPDATE meta SET value=? WHERE key='slip_allow'", (",".join(allow),))
             conn.execute("INSERT INTO groups (group_id) VALUES (?) ON CONFLICT DO NOTHING", (new,))
             conn.execute("DELETE FROM groups WHERE group_id=?", (old,))
             # ตรวจในก้อนเดียวกัน: ยังเหลือแถวผูก id เก่า = ย้ายไม่ครบ → raise ให้ rollback ทั้งก้อน
