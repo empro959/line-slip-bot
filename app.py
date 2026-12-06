@@ -6615,8 +6615,31 @@ _gemini_last_probe = 0.0  # เวลาที่ปล่อย probe ล่า
 _gemini_out_alerted = False  # เตือนเจ้าของ 'เครดิตหมด' ไปแล้วรอบนี้ยัง (เตือนครั้งเดียว/รอบ กันสแปมทุกสลิป)
 
 
+# ── ด่านกัน DM ลูกค้า (§3.60 ก่อนขั้น 5) ──────────────────────────────────────
+# OA ไส้ย่างซอย 4 เป็น OA ลูกค้า (251 เพื่อน ทักแชทจองโต๊ะ/ถามเมนู) — พอสลับเป็นตัวหลัก
+# ทุก DM จะวิ่งเข้าบอท: รูปอาหารลูกค้าถูกส่งอ่าน Gemini ว่าเป็นสลิป · ข้อความถูกตีเป็นคำสั่ง/จอง
+# → แชทส่วนตัวรับเฉพาะแอดมิน + คนที่ตั้งใน DM_ALLOW_USERS · คนอื่นเมินเงียบ (ปล่อยให้แชท/ตอบอัตโนมัติ
+#   ของ OA Manager ดูแลลูกค้าเหมือนเดิม) — เมินแต่ลง log เสมอ ไม่เงียบในฝั่งเรา
+DM_ALLOW_USERS = {u.strip() for u in os.environ.get("DM_ALLOW_USERS", "").replace("\n", ",").split(",") if u.strip()}
+
+
+def _is_customer_dm(event) -> bool:
+    """แชทส่วนตัวจากคนที่ไม่ใช่แอดมิน/ไม่อยู่ใน DM_ALLOW_USERS — กลุ่ม/ห้องไม่เกี่ยว"""
+    src = getattr(event, "source", None)
+    if getattr(src, "type", None) != "user":
+        return False
+    uid = getattr(src, "user_id", "") or ""
+    if uid in ADMIN_USER_IDS or uid in DM_ALLOW_USERS:
+        return False
+    print(f"[dm-guard] เมิน DM จากผู้ใช้ที่ไม่ได้อนุญาต uid=…{uid[-6:]} "
+          f"type={getattr(getattr(event, 'message', None), 'type', None) or getattr(event, 'type', '?')}", flush=True)
+    return True
+
+
 @handler.add(MessageEvent, message=ImageMessage)
 def handle_image(event):
+    if _is_customer_dm(event):
+        return
     # ส่งเข้า 'pool โหลดรูป' (workers เยอะ) → คว้าไฟล์จาก LINE ตอนยังสด กัน 410 'content is gone' ช่วงสลิปเยอะ
     # แล้วค่อยส่งงานหนัก (อ่าน Gemini) เข้า _slip_pool ที่จำกัด concurrency กัน memory พุ่ง
     _dl_pool.submit(_download_image_event, event)
@@ -7577,6 +7600,8 @@ def handle_join(event):
 
 @handler.add(MessageEvent, message=TextMessage)
 def handle_text(event):
+    if _is_customer_dm(event):
+        return
     text     = event.message.text.strip()
     _cmd     = _cmd_key(text)      # ใช้เทียบ 'คำสั่งทั้งข้อความ' เท่านั้น (ถอดคำลงท้ายแล้ว)
     group_id = getattr(event.source, "group_id", event.source.user_id)
@@ -7957,6 +7982,8 @@ def handle_text(event):
 
 @handler.add(PostbackEvent)
 def handle_postback(event):
+    if _is_customer_dm(event):
+        return
     data = event.postback.data or ""
     print(f"[POSTBACK] source_type={event.source.type} data={data}", flush=True)
     pb_group = getattr(event.source, "group_id", None)

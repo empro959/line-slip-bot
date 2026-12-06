@@ -6840,3 +6840,85 @@ class TestChannelTokenFromIdSecret(unittest.TestCase):
 
     def test_nothing_set_means_no_oa(self):
         self.assertEqual(app._make_line_api(7), (None, None))
+
+
+class TestCustomerDmGuard(unittest.TestCase):
+    """§3.60 ก่อนขั้น 5: OA ไส้ย่างซอย 4 มีลูกค้าทักแชท — DM ลูกค้าต้องไม่เข้าบอท
+    (รูปอาหารไม่ถูกส่งอ่านเป็นสลิป · ข้อความไม่ถูกตีเป็นคำสั่ง) แต่แอดมิน/กลุ่มต้องทำงานเหมือนเดิม"""
+
+    class _Src:
+        def __init__(s, type_, uid, gid=None):
+            s.type, s.user_id = type_, uid
+            if gid:
+                s.group_id = gid
+
+    class _Msg:
+        def __init__(s, text, mid):
+            s.text, s.id, s.type = text, mid, "text"
+
+    class _Ev:
+        def __init__(s, src, msg=None):
+            s.source, s.message, s.reply_token, s.type = src, msg, "tok", "message"
+
+    def setUp(self):
+        self.sent = []
+        self._orig = (app.line_bot_api, app.ADMIN_USER_IDS, app.DM_ALLOW_USERS, app._dl_pool)
+
+        class _Api:
+            def __init__(s, box): s.box = box
+            def reply_message(s, tok, msg): s.box.append(getattr(msg, "text", ""))
+            def push_message(s, to, msg):   s.box.append(getattr(msg, "text", ""))
+        app.line_bot_api = _Api(self.sent)
+        app.ADMIN_USER_IDS = ["Uowner"]
+        app.DM_ALLOW_USERS = {"Ustaff"}
+        self.submitted = []
+
+        class _Pool:
+            def __init__(s, box): s.box = box
+            def submit(s, fn, *a): s.box.append(fn)
+        app._dl_pool = _Pool(self.submitted)
+
+    def tearDown(self):
+        app.line_bot_api, app.ADMIN_USER_IDS, app.DM_ALLOW_USERS, app._dl_pool = self._orig
+
+    def _text(self, src, text="คำสั่ง"):
+        ev = self._Ev(src, self._Msg(text, f"mid-dm-{uuid.uuid4()}"))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            app.handle_text(ev)
+        return out.getvalue()
+
+    def test_customer_dm_text_gets_no_reply_but_is_logged(self):
+        log = self._text(self._Src("user", "Ucustomer123456"))
+        self.assertEqual(self.sent, [], "🔴 ห้ามบอทตอบลูกค้าในแชทส่วนตัว")
+        self.assertIn("[dm-guard]", log, "เมินได้ แต่ต้องลง log — ไม่เงียบฝั่งเรา")
+        self.assertNotIn("Ucustomer123456", log, "ไม่ลง user id เต็มใน log")
+
+    def test_customer_dm_image_is_not_downloaded(self):
+        ev = self._Ev(self._Src("user", "Ucustomer"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            app.handle_image(ev)
+        self.assertEqual(self.submitted, [], "🔴 รูปลูกค้าห้ามเข้าคิวอ่านสลิป")
+
+    def test_customer_dm_postback_ignored(self):
+        ev = self._Ev(self._Src("user", "Ucustomer"))
+        ev.postback = type("P", (), {"data": "resv_confirm:1"})()
+        with contextlib.redirect_stdout(io.StringIO()):
+            app.handle_postback(ev)
+        self.assertEqual(self.sent, [])
+
+    def test_admin_dm_still_works(self):
+        self._text(self._Src("user", "Uowner"))
+        self.assertTrue(self.sent, "แอดมินแชทส่วนตัวต้องใช้คำสั่งได้เหมือนเดิม")
+
+    def test_allowlisted_dm_still_works(self):
+        self._text(self._Src("user", "Ustaff"))
+        self.assertTrue(self.sent)
+
+    def test_group_message_from_anyone_still_works(self):
+        self._text(self._Src("group", "Ucustomer", gid="Cgroupdmguard"))
+        self.assertTrue(self.sent, "ในกลุ่ม ใครพิมพ์ก็ต้องทำงานเหมือนเดิม")
+
+    def test_group_image_still_queued(self):
+        ev = self._Ev(self._Src("group", "Ucustomer", gid="Cgroupdmguard"))
+        app.handle_image(ev)
+        self.assertEqual(len(self.submitted), 1)
