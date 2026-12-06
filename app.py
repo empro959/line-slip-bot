@@ -6335,10 +6335,16 @@ def _handle_secondary_callback(body: str, signature: str) -> bool:
                 continue
             src = ev.get("source") or {}
             gid = src.get("groupId") or src.get("roomId")
+            # แชทส่วนตัว → ตอบ user id ของคนทัก: user id ออกแยกตาม provider เหมือน group id
+            # ก่อนสลับ OA หลัก ต้องเอา id ใหม่ของแอดมินไปใส่ LINE_ADMIN_USER_ID ไม่งั้นด่าน DM
+            # จะมองแอดมินเป็นลูกค้า + แจ้งเตือนระบบ push ไม่ถึง (§3.60)
+            label = "group id"
+            if not gid and src.get("type") == "user":
+                gid, label = src.get("userId"), "user id ของคุณ"
             token = ev.get("replyToken")
             if gid and token:
                 try:
-                    _push_apis[idx].reply_message(token, TextSendMessage(text=f"🆔 group id (OA{idx+1}):\n{gid}"))
+                    _push_apis[idx].reply_message(token, TextSendMessage(text=f"🆔 {label} (OA{idx+1}):\n{gid}"))
                     print(f"[onboard] ตอบ groupid OA{idx+1} = {gid}", flush=True)
                 except Exception as e:
                     print(f"[onboard] OA{idx+1} ตอบ groupid ล้มเหลว: {e}", flush=True)

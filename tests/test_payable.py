@@ -6922,3 +6922,46 @@ class TestCustomerDmGuard(unittest.TestCase):
         ev = self._Ev(self._Src("group", "Ucustomer", gid="Cgroupdmguard"))
         app.handle_image(ev)
         self.assertEqual(len(self.submitted), 1)
+
+
+class TestSecondaryGroupidInDm(unittest.TestCase):
+    """OA สำรองตอบ 'groupid' ในแชทส่วนตัว = user id ของคนทัก (user id แยกตาม provider —
+    ต้องได้ id ใหม่ของแอดมินไปใส่ LINE_ADMIN_USER_ID ก่อนสลับ OA หลัก §3.60)"""
+
+    def setUp(self):
+        self.sent = []
+
+        class _Api:
+            def __init__(s, box): s.box = box
+            def reply_message(s, tok, msg): s.box.append(msg.text)
+        self._orig_apis = list(app._push_apis)
+        app._push_apis[:] = [self._orig_apis[0], _Api(self.sent)]
+        self._orig_env = os.environ.get("LINE_CHANNEL_SECRET_2")
+        os.environ["LINE_CHANNEL_SECRET_2"] = "sec2-test"
+
+    def tearDown(self):
+        app._push_apis[:] = self._orig_apis
+        if self._orig_env is None:
+            os.environ.pop("LINE_CHANNEL_SECRET_2", None)
+        else:
+            os.environ["LINE_CHANNEL_SECRET_2"] = self._orig_env
+
+    def _call(self, source):
+        body = json.dumps({"events": [{"type": "message", "replyToken": "t",
+                                       "message": {"type": "text", "text": "groupid"},
+                                       "source": source}]})
+        sig = base64.b64encode(hmac.new(b"sec2-test", body.encode(), hashlib.sha256).digest()).decode()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(app._handle_secondary_callback(body, sig))
+        return "\n".join(self.sent)
+
+    def test_dm_returns_user_id(self):
+        out = self._call({"type": "user", "userId": "Unewprovider123"})
+        self.assertIn("Unewprovider123", out)
+        self.assertIn("user id", out)
+
+    def test_group_still_returns_group_id(self):
+        out = self._call({"type": "group", "groupId": "Cnewgroup", "userId": "Ux"})
+        self.assertIn("group id", out)
+        self.assertIn("Cnewgroup", out)
+        self.assertNotIn("Ux", out)
