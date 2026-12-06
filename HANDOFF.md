@@ -1546,6 +1546,12 @@ props.setProperty('LAST_ALERT_DATE', dd.key);   // ⬅️ มาร์ค 'ห�
 
 1. พิมพ์ `ทะเบียนกลุ่ม` **เซฟเก็บไว้** ← ก่อนแตะอะไรทั้งนั้น
 2. สร้าง OA ใหม่ใต้บัญชีไส้ย่าง → ตั้ง `LINE_CHANNEL_ACCESS_TOKEN_2` / `LINE_CHANNEL_SECRET_2`
+   - 📌 **6 ธ.ค. 69:** ใช้ OA เดิม **ไส้ย่างซอย 4** (@ziy2097h · 251 เพื่อน = OA ลูกค้า) · channel ID 2012642987
+     · Messaging API เปิดไว้ใต้ **provider ของคนอื่น** → บัญชีร้านเข้า developers ไม่ได้ (404) = ออก long-lived token ไม่ได้
+     · ✅ แก้: ตั้ง `LINE_CHANNEL_ID_2` + `LINE_CHANNEL_SECRET_2` แทน token → บอทขอ stateless token (15 นาที) เองที่ `/oauth2/v3/token`
+       (`_ChannelTokenSource` / `_AutoTokenLineBotApi` · OA หลักก็ใช้ `LINE_CHANNEL_ID` ได้ถ้าไม่มี `LINE_CHANNEL_ACCESS_TOKEN`)
+     · ตั้งผ่าน OA Manager แล้ว: webhook → `/callback` + เปิด webhook + อนุญาตเข้ากลุ่ม (แชท/ตอบอัตโนมัติของลูกค้าไม่แตะ)
+     · ⚠️ ก่อนขั้น 5: OA นี้มีลูกค้าทักแชท → ต้องมีด่านกัน DM ลูกค้าเข้าโค้ดบอท + แพ็กฟรี 300 push/เดือน ใช้ร่วมกับบรอดแคสต์
    บน Render → ชี้ webhook ของ OA ใหม่มาที่ `/callback` เดิม (ช่องสำรองรับ `groupid` อยู่แล้ว)
 3. ทีละกลุ่ม: เตะบอทเก่า → เชิญบอทใหม่ → พิมพ์ `groupid` → จด id ใหม่คู่กับ id เก่า
 4. ย้ายข้อมูล: `UPDATE group_id` เก่า→ใหม่ ทุกตารางใน `_GROUP_ID_TABLES` (dry-run ก่อน) + แก้ env 14 ตัว
