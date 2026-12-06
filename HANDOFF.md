@@ -1590,7 +1590,7 @@ props.setProperty('LAST_ALERT_DATE', dd.key);   // ⬅️ มาร์ค 'ห�
   ⛔ **ห้ามแก้ Script Properties ด้วย JS setter อีก** — พิมพ์จริงเท่านั้น และอ่านค่าเก็บไว้ก่อน (ยกเว้นความลับ)
 - กู้แล้ว: `OA_GROUP_ID` = `C6a8a…449a` (id ใหม่ Sound & Pro) · `GROQ_MODEL` ไม่ต้องกู้ (โค้ดเลือกเอง/มี fallback)
 - ด่านขาเข้า fail-closed (เห็น `stat_…={"inbound_reject":2}`) = ไม่เปิดโล่ง แต่ `@bot` ตายจนกว่าจะคืน `BRIDGE_KEY`
-- ✅ เจ้าของคืน `BRIDGE_KEY` + `STATS_KEY` แล้ว (เทียบ hash กับ Render ตรงทั้งคู่) · ยังค้าง `GROQ_KEY` `OA_SECRET` `OA_TOKEN`
+- ✅ เจ้าของคืน `BRIDGE_KEY` + `STATS_KEY` แล้ว (เทียบ hash กับ Render ตรงทั้งคู่) · `GROQ_KEY` (คีย์ใหม่) + `OA_SECRET` (secret ใหม่ ตรง Render) ใส่แล้ว · ค้างแค่ `OA_TOKEN` (รอห้องคอนเทนต์แก้โค้ด stateless token)
 - เจ้าของต้องใส่เอง: `BRIDGE_KEY` (= ค่า `k=` ใน env `WEBHOOK_FORWARD_URLS`) · `STATS_KEY` (= รหัสท้าย env `CONTENT_HEARTBEAT_URL`)
   · `GROQ_KEY` (ออกใหม่ที่ console.groq.com) · `OA_SECRET` (= `LINE_CHANNEL_SECRET` ตัวใหม่)
   · `OA_TOKEN` — OA ใหม่ออก long-lived ไม่ได้ (provider คนอื่น) → bridge ต้องแก้โค้ดให้ขอ stateless token เอง (งานห้องคอนเทนต์)
