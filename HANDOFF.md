@@ -1583,6 +1583,19 @@ props.setProperty('LAST_ALERT_DATE', dd.key);   // ⬅️ มาร์ค 'ห�
 - เก็บกวาด env: ลบ `LINE_CHANNEL_ID_2` / `LINE_CHANNEL_SECRET_2` (ซ้ำตัวหลัก) · `U5998…1523` ออกจาก `LINE_ADMIN_USER_ID` · `LINE_ADMIN_PUSH_TOKEN` (โค้ดไม่ใช้แล้ว)
 - แพ็ก OA ใหม่ฟรี 300 push/เดือน ใช้ร่วมบรอดแคสต์ลูกค้า — เฝ้า `โควต้า`
 
+**🔴 เหตุ 6 ธ.ค. 69 ~19:xx — Script Properties ของ bridge หายทั้งก้อน (Claude ทำเอง)**
+- bridge = โปรเจกต์ "ไส้ย่างซอย4 social media content" ในบัญชี saiyangsoi (`/u/1/`) · กลุ่มคอนเทนต์ = **Sound & Pro**
+  (`OA_GROUP_ID` เดิม = id เก่า `C61fa…ceead`)
+- แก้ `OA_GROUP_ID` ด้วย JS setter บนหน้า Settings แล้วกดบันทึก → **ค่าทั้ง 7 ตัวหาย** (ฟอร์มไม่รับค่าที่ตั้งผ่าน JS → บันทึกค่าว่างทับ)
+  ⛔ **ห้ามแก้ Script Properties ด้วย JS setter อีก** — พิมพ์จริงเท่านั้น และอ่านค่าเก็บไว้ก่อน (ยกเว้นความลับ)
+- กู้แล้ว: `OA_GROUP_ID` = `C6a8a…449a` (id ใหม่ Sound & Pro) · `GROQ_MODEL` ไม่ต้องกู้ (โค้ดเลือกเอง/มี fallback)
+- ด่านขาเข้า fail-closed (เห็น `stat_…={"inbound_reject":2}`) = ไม่เปิดโล่ง แต่ `@bot` ตายจนกว่าจะคืน `BRIDGE_KEY`
+- เจ้าของต้องใส่เอง: `BRIDGE_KEY` (= ค่า `k=` ใน env `WEBHOOK_FORWARD_URLS`) · `STATS_KEY` (= รหัสท้าย env `CONTENT_HEARTBEAT_URL`)
+  · `GROQ_KEY` (ออกใหม่ที่ console.groq.com) · `OA_SECRET` (= `LINE_CHANNEL_SECRET` ตัวใหม่)
+  · `OA_TOKEN` — OA ใหม่ออก long-lived ไม่ได้ (provider คนอื่น) → bridge ต้องแก้โค้ดให้ขอ stateless token เอง (งานห้องคอนเทนต์)
+- `CONTENT_HEARTBEAT_GROUP` บน Render = `Cded2…e18c` (Management ใหม่) ถูกแล้ว — สัญญาณชีพโผล่ในรายงาน Management ไม่ใช่กลุ่มคอนเทนต์
+  · คืนนี้ 00:30 สัญญาณชีพจะฟ้องแดงจนกว่าจะคืน `STATS_KEY`
+
 **บทเรียน:** ก่อนทำ migration ที่ทำลายกุญแจ ต้องถามว่า "ข้อมูลที่ใช้แมปกลับ หายไปพร้อมกุญแจหรือเปล่า"
 ที่นี่คือ *ชื่อกลุ่ม* ซึ่งขอได้เฉพาะตอนบอทยังอยู่ในกลุ่ม — เป็นของที่ต้องเก็บ **ก่อน** ไม่ใช่ตอนต้องใช้
 
