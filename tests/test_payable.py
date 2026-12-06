@@ -6741,3 +6741,102 @@ class TestGroupEnvHitsAdmin(unittest.TestCase):
             app._group_display_name = orig
         self.assertIn(self.GID, txt)
         self.assertNotIn("U" + "e" * 32, txt, "แอดมินที่เป็นคนไม่ใช่กลุ่ม ห้ามโผล่ในทะเบียนกลุ่ม")
+
+
+class TestChannelTokenFromIdSecret(unittest.TestCase):
+    """🪤 เคสจริง 6 ธ.ค. 69: OA ไส้ย่างซอย 4 อยู่ใต้ provider ของคนอื่น → ออก token ในหน้า developers ไม่ได้
+    → บอทขอ token เองจาก channel ID + secret (stateless 15 นาที)"""
+
+    class _Resp:
+        def __init__(self, code, body):
+            self.status_code, self._b = code, body
+            self.text = json.dumps(body) if isinstance(body, dict) else str(body)
+        def json(self):
+            return self._b
+
+    def setUp(self):
+        self._post = app.requests.post
+        self.calls = []
+        def fake(url, **kw):
+            self.calls.append((url, kw.get("data")))
+            return self._Resp(200, {"access_token": f"tok{len(self.calls)}", "expires_in": 900})
+        app.requests.post = fake
+        self._env = {k: os.environ.get(k) for k in
+                     ("LINE_CHANNEL_ACCESS_TOKEN_7", "LINE_CHANNEL_ID_7", "LINE_CHANNEL_SECRET_7")}
+        for k in self._env:
+            os.environ.pop(k, None)
+
+    def tearDown(self):
+        app.requests.post = self._post
+        for k, v in self._env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def test_token_is_cached_then_renewed_before_expiry(self):
+        src = app._ChannelTokenSource("2012642987", "s" * 32, label="OA7")
+        self.assertEqual(src.get(), "tok1")
+        self.assertEqual(src.get(), "tok1", "ยังไม่หมดอายุ ต้องใช้ของเดิม ไม่ยิง LINE ทุกข้อความ")
+        self.assertEqual(len(self.calls), 1)
+        src._exp = app.time.time() + 60          # เหลือไม่ถึง 2 นาที → ต้องขอใหม่
+        self.assertEqual(src.get(), "tok2")
+        url, data = self.calls[0]
+        self.assertEqual(url, app.LINE_TOKEN_URL)
+        self.assertEqual(data["grant_type"], "client_credentials")
+        self.assertEqual(data["client_id"], "2012642987")
+
+    def test_refused_token_is_an_error_not_silence(self):
+        app.requests.post = lambda url, **kw: self._Resp(400, {"error": "invalid_client"})
+        src = app._ChannelTokenSource("2012642987", "bad", label="OA7")
+        with self.assertRaises(RuntimeError):
+            src.get()
+
+    def test_api_sends_fresh_bearer(self):
+        api = app._AutoTokenLineBotApi(app._ChannelTokenSource("1", "x", label="OA7"))
+        self.assertEqual(api.headers["Authorization"], "Bearer tok1")
+        self.assertIn("User-Agent", api.headers, "header อื่นของ SDK ต้องอยู่ครบ")
+
+    def test_real_sdk_request_carries_fresh_token(self):
+        """ยิงผ่านเส้นทางจริงของ SDK (get_message_quota) — ต้องได้ token ที่ขอมา ไม่ใช่ 'pending'"""
+        seen = {}
+        class _R:
+            status_code, headers, json = 200, {}, {"type": "none"}
+        class _HC:
+            def get(self, url, headers=None, params=None, stream=False, timeout=None):
+                seen["h"] = headers
+                return _R()
+        api = app._AutoTokenLineBotApi(app._ChannelTokenSource("1", "x", label="OA7"))
+        api.http_client = _HC()
+        api.get_message_quota()
+        self.assertEqual(seen["h"]["Authorization"], "Bearer tok1")
+
+    def test_env_direct_token_wins(self):
+        os.environ["LINE_CHANNEL_ACCESS_TOKEN_7"] = "direct"
+        os.environ["LINE_CHANNEL_ID_7"] = "123"
+        os.environ["LINE_CHANNEL_SECRET_7"] = "x"
+        api, src = app._make_line_api(7)
+        self.assertIsNone(src)
+        self.assertEqual(api.headers["Authorization"], "Bearer direct")
+        self.assertEqual(self.calls, [], "มี token ตรงๆ แล้ว ห้ามขอใหม่")
+
+    def test_env_id_secret_builds_auto_api(self):
+        os.environ["LINE_CHANNEL_ID_7"] = "123"
+        os.environ["LINE_CHANNEL_SECRET_7"] = "x"
+        api, src = app._make_line_api(7)
+        self.assertIsInstance(api, app._AutoTokenLineBotApi)
+        self.assertEqual(self.calls, [], "ห้ามขอ token ตอนบูต")
+
+    def test_bad_env_skips_oa_without_crashing_boot(self):
+        os.environ["LINE_CHANNEL_ID_7"] = "123"          # ไม่มี secret
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(app._make_line_api(7), (None, None))
+        self.assertIn("🔴", buf.getvalue())
+        os.environ["LINE_CHANNEL_ID_7"] = "abc"
+        os.environ["LINE_CHANNEL_SECRET_7"] = "x"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(app._make_line_api(7), (None, None))
+
+    def test_nothing_set_means_no_oa(self):
+        self.assertEqual(app._make_line_api(7), (None, None))

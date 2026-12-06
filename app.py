@@ -184,8 +184,98 @@ def _in_deep_quiet() -> bool:
         return QUIET_START_HOUR <= h < QUIET_END_HOUR
     return h >= QUIET_START_HOUR or h < QUIET_END_HOUR   # เผื่อ window ข้ามเที่ยงคืน
 
-line_bot_api = LineBotApi(LINE_TOKEN)
+# ── token จาก channel ID + secret (ไม่ต้องเข้า LINE Developers Console) ──────────────
+# 🪤 เคสจริง 6 ธ.ค. 69: OA 'ไส้ย่างซอย 4' เปิด Messaging API ไว้ใต้ provider ของคนอื่น
+#    → บัญชีร้านเข้าหน้า developers ไม่ได้ (404) = กดออก long-lived token ไม่ได้
+#    แต่ OA Manager ยังโชว์ channel ID + secret ให้แอดมิน → ใช้ขอ token เองได้ตามเอกสาร LINE
+#    (stateless channel access token: POST /oauth2/v3/token · อายุ 15 นาที · ออกได้ไม่จำกัด)
+# ⚖️ ขอใหม่เองก่อนหมดอายุ 2 นาที · ขอไม่ได้ = raise ให้ฝั่งที่เรียก log error ตามปกติ ห้ามเงียบ
+#    ไม่ขอตอนบูต — LINE ล่มตอน deploy ต้องไม่ทำให้บอทบูตไม่ขึ้น
+LINE_TOKEN_URL = "https://api.line.me/oauth2/v3/token"
+
+
+class _ChannelTokenSource:
+    """ถือ channel ID + secret แล้วคืน token ที่ยังไม่หมดอายุเสมอ (แคชในหน่วยความจำต่อ worker)"""
+
+    def __init__(self, channel_id: str, secret: str, label: str = ""):
+        cid = str(channel_id or "").strip()
+        if not cid.isdigit():
+            raise ValueError(f"channel ID ต้องเป็นตัวเลขล้วน ({label})")
+        if not (secret or "").strip():
+            raise ValueError(f"ไม่มี channel secret คู่กับ channel ID ({label})")
+        self._cid, self._secret, self._label = cid, secret.strip(), label
+        self._token, self._exp = "", 0.0
+        self._lock = threading.Lock()
+
+    def get(self) -> str:
+        now = time.time()
+        if self._token and now < self._exp - 120:
+            return self._token
+        with self._lock:
+            if self._token and time.time() < self._exp - 120:
+                return self._token
+            r = requests.post(LINE_TOKEN_URL, timeout=10, data={
+                "grant_type": "client_credentials",
+                "client_id": self._cid, "client_secret": self._secret})
+            if r.status_code != 200:
+                # ห้ามพิมพ์ secret ลง log — บอกแค่ช่องไหน + สถานะ
+                raise RuntimeError(f"ขอ token {self._label} ไม่ได้: HTTP {r.status_code} {r.text[:200]}")
+            d = r.json()
+            tok = d.get("access_token") or ""
+            if not tok:
+                raise RuntimeError(f"ขอ token {self._label} ได้คำตอบแต่ไม่มี access_token")
+            self._token = tok
+            self._exp = time.time() + float(d.get("expires_in") or 900)
+            print(f"[token] ✅ ได้ token ใหม่ {self._label} อายุ {int(self._exp - time.time())} วิ", flush=True)
+            return tok
+
+
+class _AutoTokenLineBotApi(LineBotApi):
+    """LineBotApi ที่ใส่ token สดทุกครั้งที่ยิง — SDK อ่าน self.headers ทุกคำขอ"""
+
+    def __init__(self, source: _ChannelTokenSource, **kw):
+        self._src = source
+        super().__init__("pending", **kw)
+
+    @property
+    def headers(self):
+        h = dict(self._hdr)
+        h["Authorization"] = "Bearer " + self._src.get()
+        return h
+
+    @headers.setter
+    def headers(self, value):
+        self._hdr = dict(value)
+
+
+def _make_line_api(n: int):
+    """OA ตัวที่ n (1 = หลัก) — token ตรงๆ ก่อน · ไม่มีค่อยใช้ channel ID + secret · ไม่มีทั้งคู่ = None"""
+    sfx = "" if n == 1 else f"_{n}"
+    tok = (os.environ.get(f"LINE_CHANNEL_ACCESS_TOKEN{sfx}") or "").strip()
+    if tok:
+        return LineBotApi(tok), None
+    cid = (os.environ.get(f"LINE_CHANNEL_ID{sfx}") or "").strip()
+    if not cid:
+        return None, None
+    try:
+        src = _ChannelTokenSource(cid, os.environ.get(f"LINE_CHANNEL_SECRET{sfx}") or "", label=f"OA{n}")
+    except ValueError as e:
+        # env ผิด ต้องไม่ทำให้บอทบูตไม่ขึ้นทั้งตัว — ข้าม OA นี้แต่ร้องให้ดังใน log
+        print(f"[token] 🔴 ตั้งค่า OA{n} ไม่ถูก → ข้าม OA นี้: {e}", flush=True)
+        return None, None
+    print(f"[token] OA{n} ใช้ channel ID + secret ขอ token เอง (ไม่มี LINE_CHANNEL_ACCESS_TOKEN{sfx})", flush=True)
+    return _AutoTokenLineBotApi(src), src
+
+
+line_bot_api, _MAIN_TOKEN_SRC = _make_line_api(1)
+if line_bot_api is None:
+    line_bot_api = LineBotApi(LINE_TOKEN or "")      # คงพฤติกรรมเดิม (ไม่ตั้งอะไรเลย = ยิงแล้ว 401 ใน log)
 handler      = WebhookHandler(LINE_SECRET)
+
+
+def _main_line_token() -> str:
+    """token ของ OA หลัก สำหรับโค้ดที่ใช้ SDK v3 (ต้องส่ง token เป็นสตริง)"""
+    return _MAIN_TOKEN_SRC.get() if _MAIN_TOKEN_SRC else (LINE_TOKEN or "")
 
 # แจ้งเตือนเจ้าของ/กลุ่ม management: ส่งผ่าน OA แยกได้ (ตั้ง env LINE_ADMIN_PUSH_TOKEN = access token ของ OA อื่น เช่น OA2)
 # ไม่ตั้ง = ใช้ OA เดิม (บอทเช็กสลิป) เหมือนเดิม
@@ -227,9 +317,10 @@ PUSH_WARN_RATIO = float(os.environ.get("PUSH_WARN_RATIO", "0.8"))
 PUSH_WARN_AT    = max(1, int(PUSH_FREE_LIMIT * PUSH_WARN_RATIO))
 _push_apis = [line_bot_api]        # index 0 = OA1 (ตัวหลัก)
 for _i in range(2, 10):            # รองรับ OA2..OA9 (เพิ่ม OA ได้แค่ตั้ง env LINE_CHANNEL_ACCESS_TOKEN_6/_7/... )
-    _tok2 = os.environ.get(f"LINE_CHANNEL_ACCESS_TOKEN_{_i}")
-    if _tok2:
-        _push_apis.append(LineBotApi(_tok2))
+    # หรือ LINE_CHANNEL_ID_N + LINE_CHANNEL_SECRET_N (ขอ token เอง — ดู _ChannelTokenSource)
+    _api2, _ = _make_line_api(_i)
+    if _api2 is not None:
+        _push_apis.append(_api2)
 # แผน B (แยกกลุ่มคนละ OA): แมป 'กลุ่ม → OA ตัวไหน' — LINE ให้ OA อยู่ได้กลุ่มละตัว จึง push กลุ่มนั้นด้วย token ตัวนั้น
 # รูปแบบ env OA_ROUTE="Cxxxx:2,Cyyyy:3,Czzzz:4" (groupid:เลข OA แบบ 1-based). ไม่ตั้ง = โหมดเดิม (OA1 + failover cascade)
 _oa_route = {}     # gid -> [ลำดับ OA (0-based)]; หลายตัว = สลับอัตโนมัติเมื่อเต็ม เช่น "Cxxxx:3/4/2"
@@ -5394,7 +5485,7 @@ def _reply_with_mention(event, body: str):
         try:
             from linebot.v3.messaging import (Configuration, ApiClient, MessagingApi,
                 ReplyMessageRequest, TextMessageV2, MentionSubstitutionObject, UserMentionTarget)
-            with ApiClient(Configuration(access_token=LINE_TOKEN)) as _api:
+            with ApiClient(Configuration(access_token=_main_line_token())) as _api:
                 MessagingApi(_api).reply_message(ReplyMessageRequest(
                     reply_token=event.reply_token,
                     messages=[TextMessageV2(
