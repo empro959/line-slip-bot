@@ -7035,3 +7035,42 @@ class TestSecondaryGroupidInDm(unittest.TestCase):
         self.assertIn("group id", out)
         self.assertIn("Cnewgroup", out)
         self.assertNotIn("Ux", out)
+
+
+class TestResvDayMonthFromText(unittest.TestCase):
+    """🪤 เคสจริง 8 ธ.ค. 69 กลุ่มบาร์น้ำ: 'วันจันทร์ ที่14  ธันวาคม' เขียนชัดแต่บอทถาม 'วันไหนครับ?'
+    วันที่สร้างจาก 'วันนี้' ทั้งหมด กันเทสต์เน่าตามปฏิทิน"""
+    FULL = ["มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน",
+            "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม"]
+    ABBR = ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."]
+
+    def _d(self, days=6):
+        d = (datetime.now(app.TZ) + timedelta(days=days)).date()
+        return d, app._TH_WD[d.weekday()]
+
+    def test_real_case_message(self):
+        d, wd = self._d()
+        txt = (f"จองโต๊ะ. บี10-บี15. บี11-บี16\n20คน.  คุณนุ้ย.โฟกัส\nวัน{wd} ที่{d.day}  {self.FULL[d.month-1]}\n"
+               f"เวลา6โมงเย็น\nเบอร์โทร.094-0000000")
+        self.assertEqual(app._resv_daymonth_from_text(txt), d.isoformat())
+
+    def test_followup_short_month_and_abbr(self):
+        d, _ = self._d(3)
+        self.assertEqual(app._resv_daymonth_from_text(f"วันที่ {d.day} {['มกรา','กุมภา','มีนา','เมษา','พฤษภา','มิถุนา','กรกฎา','สิงหา','กันยา','ตุลา','พฤศจิกา','ธันวา'][d.month-1]}"), d.isoformat())
+        self.assertEqual(app._resv_daymonth_from_text(f"{d.day} {self.ABBR[d.month-1]} 18:00"), d.isoformat())
+        self.assertEqual(app._resv_daymonth_from_text(f"{d.day} {self.ABBR[d.month-1]} {d.year+543}"), d.isoformat())
+
+    def test_last_mention_wins_in_draft(self):
+        d1, _ = self._d(3)
+        d2, _ = self._d(4)
+        txt = f"จอง {d1.day} {self.ABBR[d1.month-1]} 4 คน\nวันที่ {d2.day} {self.ABBR[d2.month-1]}"
+        self.assertEqual(app._resv_daymonth_from_text(txt), d2.isoformat())
+
+    def test_weekday_mismatch_backs_off(self):
+        d, wd = self._d()
+        wrong = app._TH_WD[(d.weekday() + 1) % 7]
+        self.assertIsNone(app._resv_daymonth_from_text(f"วัน{wrong} ที่{d.day} {self.FULL[d.month-1]}"))
+
+    def test_no_month_word_returns_none(self):
+        for t in ("จองโต๊ะ วันที่ 6 4 คน", "B10 20 คน 6 โมง", "", None):
+            self.assertIsNone(app._resv_daymonth_from_text(t), repr(t))

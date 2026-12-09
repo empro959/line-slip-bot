@@ -2606,6 +2606,61 @@ _TH_MON_WORD = (r"(?:ม\.?ค|ก\.?พ|มี\.?ค|เม\.?ย|พ\.?ค|ม
                 r"|มกรา|กุมภา|มีนา|เมษา|พฤษภา|มิถุนา|กรกฎา|สิงหา|กันยา|ตุลา|พฤศจิกา|ธันวา)")
 
 
+_TH_MON_NUM = ((r"ม\.?ค|มกรา", 1), (r"ก\.?พ|กุมภา", 2), (r"มี\.?ค|มีนา", 3), (r"เม\.?ย|เมษา", 4),
+               (r"พ\.?ค|พฤษภา", 5), (r"มิ\.?ย|มิถุนา", 6), (r"ก\.?ค|กรกฎา", 7), (r"ส\.?ค|สิงหา", 8),
+               (r"ก\.?ย|กันยา", 9), (r"ต\.?ค|ตุลา", 10), (r"พ\.?ย|พฤศจิกา", 11), (r"ธ\.?ค|ธันวา", 12))
+
+
+def _resv_daymonth_from_text(text: str):
+    """แกะ '14 ธันวาคม' / '14 ธ.ค.' / '14 ธันวา 69' → YYYY-MM-DD (บอกเดือนเป็นคำ)
+
+    🪤 เคสจริง 8 ธ.ค. 69 20:05 กลุ่มบาร์น้ำ: 'วันจันทร์ ที่14  ธันวาคม เวลา6โมงเย็น'
+      เขียนวันชัดเจน แต่บอทถาม 'วันไหนครับ?' · พนักงานตอบ 'วันที่ 14 ธันวา' ก็ยังไม่จบ
+      ตัวแกะเดิมมีแค่ 'd/m' กับ 'วันที่ N' (ตัวหลังถอยเมื่อมีเดือนตามมา) → รูปแบบ 'เลข+ชื่อเดือน'
+      ไม่มีใครแกะเลย ตกไปให้ AI คำนวณ ซึ่งได้วันที่ไม่ผ่าน _sane_resv_date (น่าจะปีเพี้ยน)
+    ใช้ 'ตัวสุดท้าย' ในข้อความ — ร่างที่ถามกลับต่อคำตอบไว้ท้าย คำตอบใหม่ต้องชนะ
+    ไม่ระบุปี → ปีที่ใกล้วันนี้สุด เอียงไปอนาคต (กติกาเดียวกับ _resv_date_from_text)
+    บอกชื่อวันมาด้วยแต่ไม่ตรง → ถอย (คืน None) ไม่เลือกข้าง"""
+    if not text:
+        return None
+    alts = "|".join(f"(?P<m{n}>{p})" for p, n in _TH_MON_NUM)
+    rx = re.compile(r"(?<!\d)(?P<d>\d{1,2})\s*(?:" + alts + r")[ก-๙]*\.?\s*(?P<y>\d{2,4})?(?![\d:.])")
+    found = list(rx.finditer(text))
+    if not found:
+        return None
+    m = found[-1]
+    day = int(m.group("d"))
+    mon = next(n for _, n in _TH_MON_NUM if m.group(f"m{n}"))
+    today = datetime.now(TZ).date()
+    if m.group("y"):
+        yr = int(m.group("y"))
+        if yr < 100:
+            yr = min((2000 + yr, 2500 + yr - 543), key=lambda y: abs(y - today.year))
+        elif yr >= 2400:
+            yr -= 543
+        try:
+            d = date(yr, mon, day)
+        except ValueError:
+            return None
+    else:
+        cands = []
+        for yr in (today.year, today.year + 1):
+            try:
+                cands.append(date(yr, mon, day))
+            except ValueError:
+                continue
+        if not cands:
+            return None
+        d = min(cands, key=lambda c: (abs((c - today).days), c < today))
+    wd = re.search(r"วัน(" + "|".join(_TH_WD) + r"|พฤหัส)\s*(?:ที่)?\s*$", text[max(0, m.start() - 20):m.start()])
+    if wd:
+        wd_idx = 3 if wd.group(1) == "พฤหัส" else _TH_WD.index(wd.group(1))
+        if d.weekday() != wd_idx:
+            print(f"[resv] 'วัน{wd.group(1)} {day}' ไม่ตรงกับ {d} — ไม่ทับค่าของ AI", flush=True)
+            return None
+    return d.isoformat()
+
+
 def _resv_day_only_from_text(text: str):
     """แกะ 'วันที่ 6' (บอกแต่เลขวัน ไม่บอกเดือน) → YYYY-MM-DD ของวันที่ 6 ที่ยังมาไม่ถึง
 
@@ -6050,7 +6105,8 @@ def handle_reservation_text(event, text: str, group_id: str):
 
     # พนักงานเขียนวันที่มาตรงๆ (29/8 หรือ 'วันที่ 6') → ใช้ค่านั้น ไม่ต้องพึ่งการบวกวันของ AI
     # เรียง 'มีสแลช' ก่อน เพราะบอกเดือนมาด้วย = ข้อมูลครบกว่า 'บอกแต่เลขวัน'
-    _td = _resv_date_from_text(eff_text) or _resv_day_only_from_text(eff_text)
+    _td = (_resv_daymonth_from_text(eff_text) or _resv_date_from_text(eff_text)
+           or _resv_day_only_from_text(eff_text))
     if _td and _td != info.get("resv_date"):
         print(f"[resv] ใช้วันที่ที่เขียนมาในข้อความ {_td} (AI ให้ {info.get('resv_date')}) group={group_id}", flush=True)
         info["resv_date"] = _td
