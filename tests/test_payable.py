@@ -7074,3 +7074,34 @@ class TestResvDayMonthFromText(unittest.TestCase):
     def test_no_month_word_returns_none(self):
         for t in ("จองโต๊ะ วันที่ 6 4 คน", "B10 20 คน 6 โมง", "", None):
             self.assertIsNone(app._resv_daymonth_from_text(t), repr(t))
+
+
+class TestPayableMemoDateBeatsAi(TestPayableImagePathLeavesTrace):
+    """🪤 เคสจริง 9 ธ.ค. 69: โน้ต '9/12' แต่ AI ให้ pay_for_date = 2026-09-12 (สลับวัน/เดือน)
+    → จ่าย 1,258 ลอย ไม่เกาะบิล 09/12 ที่ยอดตรงเป๊ะ · และบอทเงียบ"""
+
+    def _add_bill(self, d, amt):
+        with app._db() as conn:
+            conn.execute("INSERT INTO payable_bills (group_id, doc_date, amount, note) VALUES (?,?,?,?)",
+                         (ACCT, d, amt, "รูป"))
+            conn.commit()
+
+    def test_memo_date_wins_over_swapped_ai_date(self):
+        self._add_bill(_d(1), 15436.0)
+        self._add_bill(_d(1), 1258.0)
+        self._add_bill(_d(3), 2897.0)
+        log, _ = self._run({"doc_type": "payment", "amount": 1258.0, "receiver": self.RCV_REAL,
+                            "ref_number": "R-memo-1", "memo": f"ไส้ ({_dm(_d(1))})",
+                            "pay_for_date": _d(20)})
+        self.assertIn("ใช้โน้ต", log)
+        p = self.payments()
+        self.assertEqual(len(p), 1)
+        self.assertAlmostEqual(p[0]["allocated"], 1258.0, msg="ต้องเกาะบิลยอดตรงของวันในโน้ต")
+
+    def test_no_bill_on_memo_date_is_not_silent(self):
+        self._add_bill(_d(3), 2897.0)
+        self._add_bill(_d(3), 8933.0)
+        _, reply = self._run({"doc_type": "payment", "amount": 1258.0, "receiver": self.RCV_REAL,
+                              "ref_number": "R-memo-2", "memo": f"ไส้ ({_dm(_d(1))})"})
+        self.assertIn("ไม่พบบิลค้างของวันที่", reply)
+        self.assertIn("ย้ายจ่าย 1,258 ไปบิล", reply)
