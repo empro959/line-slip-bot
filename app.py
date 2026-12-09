@@ -3964,7 +3964,13 @@ def _process_payable_image(event, group_id: str):
         # โน้ตที่คนเขียนเองชัวร์กว่า AI เดา — ถ้าโน้ตระบุหลายบิล ใช้ทั้งชุด
         _memo_dates = _dates_from_memo(info.get("memo"))
         _ai_date = _sane_doc_date(info.get("pay_for_date"))
-        pay_for = _memo_dates if len(_memo_dates) >= 2 else (_ai_date or (_memo_dates[0] if _memo_dates else None))
+        # 🪤 เคสจริง 9 ธ.ค. 69 23:14: โน้ต '9/12' (= 9 ธ.ค.) · AI ให้ pay_for_date = 2026-09-12 (สลับวัน/เดือนแบบฝรั่ง)
+        #   ของเดิมให้ค่าของ AI ชนะโน้ตเมื่อโน้ตมีวันเดียว → ไปหาบิล 12 ก.ย. ไม่เจอ (และข้อ 2 ยอดตรงทั้งบัญชี
+        #   ถูกข้ามเพราะ from_memo) → จ่าย 1,258 ลอย ไม่เกาะบิล 09/12 ที่ยอดตรงเป๊ะ
+        #   โน้ตแกะด้วยโค้ดแบบ วัน/เดือน (ไทย) เสมอ → ชัวร์กว่าการแปลงของ AI · มีโน้ต = ใช้โน้ต
+        pay_for = _memo_dates if len(_memo_dates) >= 2 else (_memo_dates[0] if _memo_dates else _ai_date)
+        if _memo_dates and _ai_date and _ai_date not in _memo_dates:
+            print(f"[payable] วันที่: AI ให้ {_ai_date} แต่โน้ตเขียน {_memo_dates} → ใช้โน้ต group={group_id}", flush=True)
         # วันโอนย้อนก่อนบิลที่มันจ่าย = ขัดแย้งในตัวเอง → ทิ้งวันที่ แล้วใช้วันที่ส่ง (ห้ามเงียบ)
         if _payment_date_contradicts(doc_date, _memo_dates):
             _today = datetime.now(TZ).date().isoformat()
@@ -4001,6 +4007,12 @@ def _process_payable_image(event, group_id: str):
                        f"👉 พิมพ์  ย้ายจ่าย {amount:,.0f} ไปบิล <ยอดบิล>\n"
                        f"   หรือเขียนโน้ตบนสลิปว่า 'ค้าง <ยอดที่เหลือ>' ครั้งหน้า บอทจะชี้ใบเองได้เลย\n"
                        f"✅ ยอดรวมค้างจ่ายถูกต้องแล้ว — ที่ยังไม่รู้คือ 'ใบไหน' เท่านั้น", force=True)
+            elif pay_for:
+                # ระบุวันมาแต่หาบิลของวันนั้นไม่เจอ — ของเดิมเงียบ ยอดลอยอยู่ คนเห็นบิลยังค้างในการ์ดแล้วงง
+                _pd = ", ".join(_ddmmyy(d) for d in ([pay_for] if isinstance(pay_for, str) else pay_for))
+                notify(f"❓ จ่าย {amount:,.2f} — ไม่พบบิลค้างของวันที่ {_pd} ที่จะตัดให้\n"
+                       f"👉 ถ้าเป็นของบิลอื่น พิมพ์  ย้ายจ่าย {amount:,.0f} ไปบิล <ยอดบิล>\n"
+                       f"✅ ยอดรวมค้างจ่ายถูกต้องแล้ว — แค่ยังไม่ได้ผูกกับบิลใบไหน", force=True)
         save_payable_payment(acct, amount, sender=info.get("sender"),
                              # วันเวลาบนสลิปต้องผ่านด่านเดียวกับเส้นสลิปรายรับ (§3.25) ไม่งั้นปีเพี้ยนลง DB ได้
                              ref_number=ref, slip_dt=_sane_slip_dt(info.get("datetime")),
