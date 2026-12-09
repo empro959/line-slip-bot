@@ -778,7 +778,7 @@ def extract_slip_info(image_bytes: bytes, retry: bool = False, dining: bool = Fa
         "ดูรูปนี้ว่าเป็นสลิป/หลักฐานการชำระเงินให้ร้านหรือไม่ "
         "(โอนผ่านธนาคาร/แอปธนาคาร หรือจ่ายผ่านเป๋าตัง/G-Wallet/รัฐช่วยจ่าย เช่น ไทยช่วยไทย คนละครึ่ง เราชนะ) "
         "แล้วตอบ JSON เท่านั้น ไม่มีข้อความอื่น:\n\n"
-        '{"is_slip":true,"sender":null,"amount":0.00,"datetime":null,"bank":null,'
+        '{"is_slip":true,"sender":null,"amount":0.00,"datetime":null,"datetime_text":null,"bank":null,'
         '"account":null,"receiver":null,"receiver_account":null,"ref_number":null,"cropped":false,"fraud_score":0,"fraud_reasons":[],"is_card_settlement":false'
         + _bill_json + '}\n\n'
         "is_slip: true ถ้าเป็นหลักฐานการชำระเงิน/โอนเงิน/เติมเงินสำเร็จ "
@@ -842,6 +842,8 @@ def extract_slip_info(image_bytes: bytes, retry: bool = False, dining: bool = Fa
         "cropped: true ถ้าสลิปถูกตัด/ครอป หรือมีบางส่วนถูกบัง/นิ้วบัง จนข้อมูลสำคัญ (ปลายทาง/ยอดเงิน/เลขอ้างอิง) มองไม่เห็นครบ\n\n"
         "datetime: ดึงวันเวลาจากสลิป แปลงเป็น ค.ศ. รูปแบบ ISO YYYY-MM-DDTHH:MM:SS เสมอ "
         "(สลิปไทยใช้ พ.ศ. เช่น 2569 = ค.ศ. 2026 ให้ลบ 543)\n"
+        "datetime_text: วันเวลา 'ตามตัวอักษรที่พิมพ์บนสลิป' ลอกมาตรงๆ ไม่ต้องแปลงอะไร เช่น '8 ธ.ค. 69 23:58 น.' "
+        "หรือ '08/12/2569 23:58' (โค้ดจะใช้ตรวจซ้ำอีกชั้น)\n"
         # กับดักเดียวกับเคส 13 ก.ย. 26 ฝั่งบัญชีเจ้าหนี้ — ปิดทั้งสองเส้นทางพร้อมกัน
         + '  📅 **ตารางเดือนไทย — เทียบทีละตัว ห้ามเดาจากตัวอักษรแรก**\\n     ม.ค.=01 · ก.พ.=02 · มี.ค.=03 · เม.ย.=04 · พ.ค.=05 · มิ.ย.=06 · ก.ค.=07 · ส.ค.=08 · ก.ย.=09 · ต.ค.=10 · พ.ย.=11 · ธ.ค.=12\\n     ⚠️ คู่ที่สลับกันบ่อยเพราะต่างกันตัวเดียว — ต้องอ่านตัวที่ 2 ให้ชัดก่อนตอบ:\\n       **ก.ย.(09) ↔ ก.ค.(07)** · **พ.ค.(05) ↔ พ.ย.(11)** · **มี.ค.(03) ↔ มิ.ย.(06)** · ม.ค.(01) ↔ มี.ค.(03)\\n' + 
         "⚠️ ห้ามนำเรื่องวันที่ (ว่าเป็นอนาคตหรืออดีต) มาเป็นเหตุผล fraud โดยเด็ดขาด ไม่ว่ากรณีใดๆ — "
@@ -1391,6 +1393,50 @@ def _sane_slip_dt(dt):
     return raw
 
 
+_TH_MONTHS = {"มค": 1, "กพ": 2, "มีค": 3, "เมย": 4, "พค": 5, "มิย": 6,
+              "กค": 7, "สค": 8, "กย": 9, "ตค": 10, "พย": 11, "ธค": 12,
+              "มกราคม": 1, "กุมภาพันธ์": 2, "มีนาคม": 3, "เมษายน": 4, "พฤษภาคม": 5, "มิถุนายน": 6,
+              "กรกฎาคม": 7, "สิงหาคม": 8, "กันยายน": 9, "ตุลาคม": 10, "พฤศจิกายน": 11, "ธันวาคม": 12}
+_EN_MONTHS = {m: i + 1 for i, m in enumerate(
+    ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"))}
+
+
+def _parse_slip_dt_text(text):
+    """แปลง 'วันเวลาตามตัวอักษรบนสลิป' → ISO 'YYYY-MM-DDTHH:MM:SS' ด้วยโค้ด (ไม่พึ่ง AI แปลง)
+    คืน None ถ้าแกะไม่ออก · ไม่ตรวจว่าสมเหตุผล (ให้ _sane_slip_dt ทำ)
+
+    🪤 เคสจริง 8 ธ.ค. 69 23:58: สลิป K+ 339 บาท พิมพ์ '8 ธ.ค. 69' ชัดเจน
+      แต่ AI แปลงเองได้ 2023-10-08 (ทั้งปีทั้งเดือนผิด) ตัวเก่งอ่านซ้ำก็ยังผิด → ช่องวันที่ว่าง
+      → ให้ AI 'ลอกตัวอักษร' อย่างเดียว แล้วโค้ดแปลงเดือนไทย/พ.ศ. เอง (งานแปลงคือจุดที่ AI พลาด ไม่ใช่การอ่าน)
+    ปี 2 หลัก: เลือกระหว่าง ค.ศ. 20xx / พ.ศ. 25xx ตัวที่ใกล้ปีนี้สุด (สลิปไทยพิมพ์ '69' · สลิปอังกฤษพิมพ์ '26')
+    — นี่คือการอ่านปีที่พิมพ์อยู่จริง ไม่ใช่การเดาปีให้ (ไม่มีปีบนสลิป = คืน None)"""
+    if not text:
+        return None
+    s = str(text).translate(str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")).strip()
+    month = None
+    m = re.search(r"(\d{1,2})\s*([ก-ฮะ-์\.]+|[A-Za-z]{3,})\s*(\d{2,4})", s)
+    if m:
+        name = m.group(2).replace(".", "")
+        month = _TH_MONTHS.get(name) or _EN_MONTHS.get(name[:3].lower())
+    if not month:
+        m = re.search(r"(\d{1,2})\s*[/\-.]\s*(\d{1,2})\s*[/\-.]\s*(\d{2,4})", s)
+        month = int(m.group(2)) if m else None
+    if not m or not month:
+        return None
+    day, year = int(m.group(1)), int(m.group(3))
+    this_year = datetime.now(TZ).year
+    if year < 100:
+        year = min((2000 + year, 2500 + year - 543), key=lambda y: abs(y - this_year))
+    elif year >= 2400:
+        year -= 543
+    t = re.search(r"(\d{1,2})\s*[:.]\s*(\d{2})(?:\s*[:.]\s*(\d{2}))?", s[m.end():])
+    hh, mm, ss = (int(t.group(1)), int(t.group(2)), int(t.group(3) or 0)) if t else (0, 0, 0)
+    try:
+        return datetime(year, month, day, hh, mm, ss).strftime("%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return None
+
+
 def resolve_slip_datetime(info: dict, image_bytes=None, dining=False, reread=None):
     """ตัดสิน 'วันเวลาบนสลิป' ให้จบในที่เดียว — ปลายน้ำทุกจุดเห็นค่าที่ผ่านตาข่ายแล้วเสมอ
 
@@ -1407,9 +1453,19 @@ def resolve_slip_datetime(info: dict, image_bytes=None, dining=False, reread=Non
     reread = ฉีดได้ (เทส) · ค่าตั้งต้นคือ extract_slip_info ตัวจริง
     ตั้ง info['_dt_rejected'] ไว้ให้ build_verdict บอกคนอ่านว่า 'ทำไมช่องวันที่ว่าง' — ห้ามทิ้งเงียบ"""
     raw = info.get("datetime")
-    if raw and not _sane_slip_dt(raw) and image_bytes:
+    if raw and not _sane_slip_dt(raw):
+        # ด่านถูกสุดก่อน: โค้ดแปลงจากตัวอักษรที่ AI ลอกมา (ไม่ต้องเรียก AI ซ้ำ)
+        from_text = _parse_slip_dt_text(info.get("datetime_text"))
+        if from_text and _sane_slip_dt(from_text):
+            print(f"[slip] วันที่: AI แปลงได้ {raw!r} (ไม่สมเหตุผล) → แปลงจากตัวอักษรบนสลิป "
+                  f"{info.get('datetime_text')!r} ได้ {from_text!r} → ใช้ค่านี้", flush=True)
+            info["datetime"] = from_text
+    if raw and not _sane_slip_dt(info.get("datetime")) and image_bytes:
         try:
-            dt2 = ((reread or extract_slip_info)(image_bytes, retry=True, dining=dining) or {}).get("datetime")
+            r2 = (reread or extract_slip_info)(image_bytes, retry=True, dining=dining) or {}
+            dt2 = r2.get("datetime")
+            if not _sane_slip_dt(dt2):
+                dt2 = _parse_slip_dt_text(r2.get("datetime_text")) or dt2
             if dt2 and _sane_slip_dt(dt2):
                 print(f"[slip] วันที่: รอบแรกอ่าน {raw!r} (ไม่สมเหตุผล) → โมเดลแรงอ่าน {dt2!r} ใช้ได้ → ใช้ค่าใหม่", flush=True)
                 info["datetime"] = dt2

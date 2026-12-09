@@ -5676,6 +5676,59 @@ class TestResolveSlipDatetime(PayableTestCase):
 
         self.assertIsNone(dup, "ปีเพี้ยนเหมือนกันทั้งคู่ ไม่ใช่เหตุให้ฟันธงว่าซ้ำ")
 
+    # ── เคสจริง 8 ธ.ค. 69 23:58: AI แปลงเองได้ 2023-10-08 → ให้โค้ดแปลงจากตัวอักษรบนสลิป ──
+    def _be2(self, d):   # ปี พ.ศ. 2 หลักแบบที่ K+ พิมพ์
+        return str(d.year + 543)[-2:]
+
+    def test_parse_text_thai_short_month_be_year(self):
+        th = ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."]
+        y = datetime.now(app.TZ).year
+        for i, m in enumerate(th, 1):
+            self.assertEqual(app._parse_slip_dt_text(f"8 {m} {str(y + 543)[-2:]} 23:58 น."),
+                             f"{y}-{i:02d}-08T23:58:00", m)
+
+    def test_parse_text_other_formats(self):
+        y = datetime.now(app.TZ).year
+        self.assertEqual(app._parse_slip_dt_text(f"08/12/{y + 543} 23:58:07"), f"{y}-12-08T23:58:07")
+        self.assertEqual(app._parse_slip_dt_text(f"08 Dec {str(y)[-2:]}, 11:05"), f"{y}-12-08T11:05:00")
+        self.assertEqual(app._parse_slip_dt_text(f"๘ ธันวาคม {y + 543} ๒๓:๕๘"), f"{y}-12-08T23:58:00")
+        self.assertEqual(app._parse_slip_dt_text(f"8.12.{y} 09.30"), f"{y}-12-08T09:30:00")
+        for bad in (None, "", "เมื่อวาน", "8 ธ.ค.", "31 ก.พ. 69 10:00"):
+            self.assertIsNone(app._parse_slip_dt_text(bad), repr(bad))
+
+    def test_text_rescues_wrong_iso_without_pro_call(self):
+        d = datetime.now(app.TZ) - timedelta(days=1)
+        calls = []
+
+        def _reread(img, retry=False, dining=False):
+            calls.append(retry)
+            return {}
+
+        info = {"datetime": "2023-10-08T23:58:00",
+                "datetime_text": f"{d.day} ธ.ค. {self._be2(d)} 23:58 น.".replace(
+                    "ธ.ค.", ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.",
+                             "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."][d.month - 1])}
+        kept = app.resolve_slip_datetime(info, image_bytes=b"x", reread=_reread)
+        self.assertEqual(kept, f"{d:%Y-%m-%d}T23:58:00")
+        self.assertEqual(calls, [], "แปลงจากตัวอักษรได้แล้ว ไม่ต้องเสียเงินเรียกตัวเก่ง")
+        self.assertNotIn("_dt_rejected", info)
+
+    def test_text_of_genuinely_old_slip_still_dropped(self):
+        """⚖️ ตัวอักษรบอกว่าสลิปเก่าจริง → ยังต้องทิ้ง ไม่ใช่ปล่อยผ่าน"""
+        info = {"datetime": "2023-10-08T23:58:00", "datetime_text": "8 ต.ค. 66 23:58 น."}
+        self.assertIsNone(app.resolve_slip_datetime(info))
+        self.assertIn("_dt_rejected", info)
+
+    def test_pro_text_used_when_pro_iso_wrong(self):
+        d = datetime.now(app.TZ) - timedelta(days=2)
+
+        def _reread(img, retry=False, dining=False):
+            return {"datetime": "2023-01-01T10:00:00", "datetime_text": f"{d:%d/%m}/{d.year + 543} 10:00"}
+
+        info = {"datetime": "2023-10-08T23:58:00"}
+        self.assertEqual(app.resolve_slip_datetime(info, image_bytes=b"x", reread=_reread),
+                         f"{d:%Y-%m-%d}T10:00:00")
+
 
 class TestBillDateFarFromToday(PayableTestCase):
     """🔴 วันบนบิลที่ 'ดูสมเหตุผล แต่ผิด' — ตาข่ายเดิมจับไม่ได้ (เจ้าของแจ้ง 16/11/2569)
