@@ -179,6 +179,7 @@ class McpTest(unittest.TestCase):
 
     # ── JSON-RPC + เครื่องมือ ──
     def test_tools_all_read_only(self):
+        """ไม่มีตัวทำจริง (appliers) = ไม่มีเครื่องมือเสนอแก้โผล่เลย — ทางเขียนทดสอบใน test_mcp_write"""
         self.make()
         _cid, t = self.connect()
         init = self.call(t["access_token"], "initialize", {"protocolVersion": "2025-06-18"})
@@ -192,6 +193,8 @@ class McpTest(unittest.TestCase):
         self.make()
         _cid, t = self.connect()
         for x in self.call(t["access_token"], "tools/list")["result"]["tools"]:
+            if x["name"] == "get_change_status":   # ต้องมี change_id — ทดสอบใน test_mcp_write
+                continue
             out = self.call(t["access_token"], "tools/call", {"name": x["name"], "arguments": {}})
             self.assertFalse(out["result"]["isError"], (x["name"], out))
 

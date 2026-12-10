@@ -14,7 +14,8 @@
   POST /oauth/token      (authorization_code + PKCE S256 / refresh_token หมุนทุกครั้ง)
   POST /mcp              (Streamable HTTP · JSON-RPC 2.0 · ตอบ application/json)
 
-🔴 อ่านอย่างเดียวทั้งชุด — ไม่มีเครื่องมือไหนเขียน DB / ส่ง LINE / เขียน Drive
+🔴 อ่าน = ทำได้ทันที · แก้ = เครื่องมือ propose_* (mcp_write.py) แค่ "เสนอ" แล้วเจ้าของกดยืนยันที่
+   GET/POST /mcp/confirm/<id> (ใส่รหัสเจ้าของ) ระบบถึงทำจริง — Claude ไม่มีทางแก้ข้อมูลเอง
 🔴 เก็บแค่ hash ของ code/token · redirect รับเฉพาะของ Claude (กันเว็บอื่นหลอกขอ code)
 """
 import hashlib
@@ -44,7 +45,8 @@ LOCK_FAILS, LOCK_WINDOW = 5, 15 * 60
 INSTRUCTIONS = ("ร้านไส้ย่างซอย๔ · ยอดเงินเป็นบาท · วันที่เป็น ค.ศ. (YYYY-MM-DD) เวลาไทย · "
                 "เรียก system_status ก่อนรายงานตัวเลข · pos_* = ใบเสร็จจริงจาก POS (สดที่สุด) · "
                 "sales_* = dashboard การเงิน (ค่าใช้จ่าย/กำไร นำเข้าตี 1) · สลิป/เจ้าหนี้/จองโต๊ะมาจากบอท LINE ไส้ย่างซอย 4 · ไม่มีข้อมูล = บอกว่าไม่มี ห้ามเดาเป็น 0 · "
-                "เครื่องมือชุดนี้อ่านอย่างเดียว แก้อะไรไม่ได้")
+                "แก้ข้อมูล = เครื่องมือ propose_* ได้ confirm_url ให้เจ้าของเปิดแล้วกดยืนยันเอง "
+                "ห้ามบอกว่าแก้แล้วจนกว่า get_change_status จะตอบ applied")
 
 
 def new_secret() -> str:
@@ -104,13 +106,16 @@ def create_tables(conn, use_pg):
     conn.execute(f"CREATE TABLE IF NOT EXISTS mcp_oauth_grant (id {pk}, kind TEXT NOT NULL, "
                  "token_hash TEXT NOT NULL UNIQUE, client_id TEXT NOT NULL, redirect_uri TEXT, "
                  f"code_challenge TEXT, expires_at {ts} NOT NULL, used_at {ts}, created_at {ts})")
+    import mcp_write
+    mcp_write.create_tables(conn, use_pg)
 
 
 class McpServer:
     """ห่อทุกอย่างของตัวเชื่อม — รับของจาก app.py ผ่าน DI (ไม่ import app → ไม่วน)"""
 
     def __init__(self, *, db, tz, use_pg, storage_desc, sync_url, slip_groups, payable_groups,
-                 payable_outstanding, enabled, password, base_url, now=time.time, fetch=None, pos=None):
+                 payable_outstanding, enabled, password, base_url, now=time.time, fetch=None, pos=None,
+                 appliers=None):
         self.db, self.tz, self.use_pg = db, tz, use_pg
         self.storage_desc, self.sync_url = storage_desc, (sync_url or "").strip()
         self.slip_groups, self.payable_groups = slip_groups, payable_groups
@@ -126,6 +131,9 @@ class McpServer:
         self._tables_ready = False
         from mcp_pos import PosTools
         self.pos = pos or PosTools(tz=tz, now=now)
+        from mcp_write import WriteTools
+        self.writes = WriteTools(db=db, tz=tz, now=now, use_pg=use_pg, base_url=self.base_url,
+                                 payable_groups=payable_groups, pos=self.pos, appliers=appliers)
 
     # ── ตาราง OAuth (สร้างเองครั้งแรก · idempotent · ใช้ได้ทั้ง PG/SQLite) ──
     def _ensure_tables(self):
@@ -400,12 +408,15 @@ class McpServer:
 
     def _all_tools(self):
         return ([(n, getattr(self, f), d, p) for n, f, d, p in self.TOOLS]
-                + [(n, getattr(self.pos, f), d, p) for n, f, d, p in self.pos.TOOLS])
+                + [(n, getattr(self.pos, f), d, p) for n, f, d, p in self.pos.TOOLS]
+                + [(n, getattr(self.writes, f), d, p) for n, f, d, p in self.writes.TOOLS
+                   if f == "t_status" or self.writes.has(n)])
 
     def tool_list(self):
         return [{"name": n, "description": d,
                  "inputSchema": {"type": "object", "properties": p, "additionalProperties": False},
-                 "annotations": {"readOnlyHint": True, "openWorldHint": False}}
+                 "annotations": {"readOnlyHint": not n.startswith("propose_"), "destructiveHint": False,
+                                 "openWorldHint": False}}
                 for n, _f, d, p in self._all_tools()]
 
     def run_tool(self, name, args):
@@ -569,7 +580,8 @@ def create_blueprint(srv: McpServer) -> Blueprint:
         return _page(
             f"<h1>อนุญาตให้ {html.escape(client.get('client_name') or 'Claude')} อ่านข้อมูลร้านไส้ย่างซอย๔?</h1>"
             "<ul><li>อ่าน: ใบเสร็จ/ยอดขาย/เมนู/กะจาก POS · ยอดขาย-กำไรจาก dashboard · สลิปโอน · เจ้าหนี้ · จองโต๊ะ · โต๊ะโอนขาด</li>"
-            "<li>ทำไม่ได้: แก้ ลบ ส่งข้อความ LINE หรือเขียนอะไรทั้งสิ้น</li></ul>"
+            "<li>แก้: เสนอได้อย่างเดียว (จองโต๊ะ · เจ้าหนี้ · ราคา/ของหมดในเมนู POS) — มีผลเมื่อคุณเปิดลิงก์แล้วกดยืนยันด้วยรหัสนี้ทุกครั้ง</li>"
+            "<li>ทำไม่ได้: ใบเสร็จขาย รหัสพนักงาน ส่งข้อความหาลูกค้า</li></ul>"
             f"<p class='muted'>ส่งกลับไปที่ <b>{html.escape(host)}</b> · ใช้ได้ 30 วัน ต่ออายุเองเมื่อใช้งาน "
             "· เปลี่ยน MCP_OWNER_PASSWORD หรือปิด MCP_ENABLED ที่ Render = ตัดการเชื่อม</p>"
             + (f"<p class='err'>{html.escape(err)}</p>" if err else "")
@@ -604,6 +616,27 @@ def create_blueprint(srv: McpServer) -> Blueprint:
             status, body = srv._tokens(g["client_id"])
             return _json(body, status)
         return _json({"error": "unsupported_grant_type"}, 400)
+
+    @bp.route("/mcp/confirm/<cid>", methods=["GET", "POST"])
+    def confirm(cid):
+        if not srv.on:
+            return off()
+        srv._ensure_tables()
+        c = srv.writes.get(cid)
+        if not c:
+            return _page("<h1>ไม่พบใบเสนอนี้</h1><p>ลิงก์ผิดหรือถูกลบแล้ว</p>", 404)
+        err = ""
+        if request.method == "POST" and c["status"] == "pending":
+            approve = request.form.get("decision") == "approve"
+            if srv._locked():
+                err = "ใส่รหัสผิดหลายครั้ง — รอ 15 นาทีแล้วลองใหม่"
+            elif not srv._check_password(request.form.get("password")):
+                # ไม่ยืนยันก็ต้องใช้รหัส — กันคนที่ได้ลิงก์ไปกดทิ้งใบของเจ้าของ
+                err = "รหัสไม่ถูกต้อง"
+            else:
+                srv.writes.decide(cid, approve)
+                return _page(srv.writes.page_body(srv.writes.get(cid), done=True))
+        return _page(srv.writes.page_body(c, err), 401 if err else 200)
 
     @bp.route("/mcp", methods=["GET", "POST", "DELETE"])
     def mcp():
@@ -645,6 +678,11 @@ def register(app, **deps):
         import psycopg2
         loader, archive = pg_source(pos_url, psycopg2)
     deps.setdefault("pos", PosTools(tz=deps["tz"], now=time.time, loader=loader, archive=archive))
+    pos_w = os.environ.get("POS_WRITE_DATABASE_URL", "").strip()
+    if pos_w:
+        import psycopg2
+        from mcp_pos import pg_menu_writer
+        deps.setdefault("appliers", {})["pos_menu"] = pg_menu_writer(pos_w, psycopg2)
     srv = McpServer(
         enabled=os.environ.get("MCP_ENABLED", "").strip() in ("1", "true", "yes"),
         password=os.environ.get("MCP_OWNER_PASSWORD", ""),
