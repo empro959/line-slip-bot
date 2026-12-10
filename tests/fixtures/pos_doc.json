@@ -1,0 +1,513 @@
+{
+ "doc": {
+  "payments": [
+   {
+    "id": "p5x1gmt0w",
+    "v": 2,
+    "sid": "sbl12znkb",
+    "receiptNo": "R261210-0001",
+    "method": "cash",
+    "amount": 510,
+    "claim": "lmsg1m",
+    "sub": 510,
+    "disc": 0,
+    "service": 0,
+    "vat": 0,
+    "received": 1000,
+    "at": 1796885375661,
+    "by": "c",
+    "shiftId": "shdnvf3cgz",
+    "day": "261210",
+    "name": "A1",
+    "type": "dine",
+    "zone": "A",
+    "guests": 2,
+    "pr": "",
+    "training": false,
+    "lines": [
+     {
+      "id": "ix68ijnkq",
+      "itemId": "xไส้ย่าง",
+      "name": "ไส้ย่าง",
+      "qty": 2,
+      "price": 120,
+      "station": "kitchen"
+     },
+     {
+      "id": "ivlm7fjmd",
+      "itemId": "xเบียร์",
+      "name": "เบียร์",
+      "qty": 3,
+      "price": 90,
+      "station": "kitchen"
+     }
+    ]
+   },
+   {
+    "id": "pj89nqbsc",
+    "v": 2,
+    "sid": "soldttarx",
+    "receiptNo": "R261210-0002",
+    "method": "promptpay",
+    "amount": 290,
+    "claim": "fz3wwx",
+    "sub": 340,
+    "disc": 50,
+    "service": 0,
+    "vat": 0,
+    "received": 290,
+    "at": 1796885375665,
+    "by": "c",
+    "shiftId": "shdnvf3cgz",
+    "day": "261210",
+    "name": "A2",
+    "type": "dine",
+    "zone": "A",
+    "guests": 2,
+    "pr": "",
+    "training": false,
+    "lines": [
+     {
+      "id": "ij7zhb2to",
+      "itemId": "xไส้ย่าง",
+      "name": "ไส้ย่าง",
+      "qty": 1,
+      "price": 120,
+      "station": "kitchen"
+     },
+     {
+      "id": "i4wqvpjpz",
+      "itemId": "xข้าวเหนียว",
+      "name": "ข้าวเหนียว",
+      "qty": 2,
+      "price": 20,
+      "station": "kitchen"
+     },
+     {
+      "id": "ipukj2b0l",
+      "itemId": "xเบียร์",
+      "name": "เบียร์",
+      "qty": 2,
+      "price": 90,
+      "station": "kitchen"
+     }
+    ]
+   },
+   {
+    "id": "piis2d5rw",
+    "v": 2,
+    "sid": "s9e8ajpv3",
+    "receiptNo": "R261210-0003",
+    "method": "cash",
+    "amount": 600,
+    "claim": "eqs28l",
+    "sub": 600,
+    "disc": 0,
+    "service": 0,
+    "vat": 0,
+    "received": 600,
+    "at": 1796885375667,
+    "by": "c",
+    "shiftId": "shdnvf3cgz",
+    "day": "261210",
+    "name": "A3",
+    "type": "dine",
+    "zone": "A",
+    "guests": 2,
+    "pr": "",
+    "training": false,
+    "lines": [
+     {
+      "id": "i05b9bbjd",
+      "itemId": "xไส้ย่าง",
+      "name": "ไส้ย่าง",
+      "qty": 5,
+      "price": 120,
+      "station": "kitchen"
+     }
+    ]
+   },
+   {
+    "id": "pyaxkkmrg",
+    "v": 2,
+    "sid": "sqy7vbzko",
+    "receiptNo": "R261210-0004",
+    "method": "cash",
+    "amount": 480,
+    "claim": "44fvhi",
+    "sub": 480,
+    "disc": 0,
+    "service": 0,
+    "vat": 0,
+    "received": 1000,
+    "at": 1796885375672,
+    "by": "c",
+    "shiftId": "shdnvf3cgz",
+    "day": "261210",
+    "name": "A4",
+    "type": "dine",
+    "zone": "A",
+    "guests": 2,
+    "pr": "",
+    "training": false,
+    "lines": [
+     {
+      "id": "ipk2qs41g",
+      "itemId": "xไส้ย่าง",
+      "name": "ไส้ย่าง",
+      "qty": 1,
+      "price": 120,
+      "station": "kitchen"
+     },
+     {
+      "id": "ieve954ox",
+      "itemId": "xเบียร์",
+      "name": "เบียร์",
+      "qty": 4,
+      "price": 90,
+      "station": "kitchen"
+     }
+    ]
+   },
+   {
+    "id": "pyd0jxy3r",
+    "v": 2,
+    "sid": "s4qgxf1mf",
+    "receiptNo": "R261210-0005",
+    "method": "cash",
+    "amount": 360,
+    "claim": "0drh91",
+    "sub": 360,
+    "disc": 0,
+    "service": 0,
+    "vat": 0,
+    "received": 500,
+    "at": 1796885375676,
+    "by": "c",
+    "shiftId": "shdnvf3cgz",
+    "day": "261210",
+    "name": "B1",
+    "type": "dine",
+    "zone": "B",
+    "guests": 2,
+    "pr": "",
+    "training": false,
+    "lines": [
+     {
+      "id": "iddtykkbg",
+      "itemId": "xไส้ย่าง",
+      "name": "ไส้ย่าง",
+      "qty": 3,
+      "price": 120,
+      "station": "kitchen"
+     }
+    ]
+   },
+   {
+    "id": "pyd3dbltu",
+    "v": 2,
+    "sid": "sr3ns277g",
+    "receiptNo": "R261210-0006",
+    "method": "promptpay",
+    "amount": 190,
+    "claim": "hf1g75",
+    "sub": 190,
+    "disc": 0,
+    "service": 0,
+    "vat": 0,
+    "received": 190,
+    "at": 1796885375681,
+    "by": "c",
+    "shiftId": "shdnvf3cgz",
+    "day": "261210",
+    "name": "B2",
+    "type": "dine",
+    "zone": "B",
+    "guests": 2,
+    "pr": "",
+    "training": false,
+    "lines": [
+     {
+      "id": "igokov7gf",
+      "itemId": "xข้าวเหนียว",
+      "name": "ข้าวเหนียว",
+      "qty": 5,
+      "price": 20,
+      "station": "kitchen"
+     },
+     {
+      "id": "imqx5ch9t",
+      "itemId": "xเบียร์",
+      "name": "เบียร์",
+      "qty": 1,
+      "price": 90,
+      "station": "kitchen"
+     }
+    ]
+   },
+   {
+    "id": "pw5y6lw4z",
+    "v": 2,
+    "sid": "suuivh6ad",
+    "receiptNo": "T261210-0001",
+    "method": "cash",
+    "amount": 1200,
+    "claim": "6o70e5",
+    "sub": 1200,
+    "disc": 0,
+    "service": 0,
+    "vat": 0,
+    "received": 2000,
+    "at": 1796885375688,
+    "by": "c",
+    "shiftId": "shdnvf3cgz",
+    "day": "261210",
+    "name": "L1",
+    "type": "dine",
+    "zone": "L",
+    "guests": 2,
+    "pr": "",
+    "training": true,
+    "lines": [
+     {
+      "id": "iqhw8ubim",
+      "itemId": "xไส้ย่าง",
+      "name": "ไส้ย่าง",
+      "qty": 10,
+      "price": 120,
+      "station": "kitchen"
+     }
+    ]
+   }
+  ],
+  "adjustments": [
+   {
+    "id": "agwx8zuor",
+    "no": "A261210-0001",
+    "payId": "piis2d5rw",
+    "receiptNo": "R261210-0003",
+    "name": "A3",
+    "kind": "void",
+    "delta": -600,
+    "method": "cash",
+    "tickets": 1,
+    "before": 600,
+    "after": 0,
+    "reason": "ทดสอบ",
+    "by": "c",
+    "approver": "ผู้จัดการ",
+    "at": 1796885375669,
+    "shiftId": "shdnvf3cgz",
+    "training": false
+   },
+   {
+    "id": "a2t21wywo",
+    "no": "A261210-0002",
+    "payId": "pyaxkkmrg",
+    "receiptNo": "R261210-0004",
+    "name": "A4",
+    "kind": "refund",
+    "delta": -360,
+    "method": "cash",
+    "lineIds": [
+     "ieve954ox"
+    ],
+    "items": "4 × เบียร์",
+    "before": 480,
+    "after": 120,
+    "reason": "เบียร์ไม่เย็น",
+    "by": "c",
+    "approver": "ผู้จัดการ",
+    "at": 1796885375673,
+    "shiftId": "shdnvf3cgz",
+    "training": false
+   },
+   {
+    "id": "ab584ttn6",
+    "no": "A261210-0003",
+    "payId": "pyd0jxy3r",
+    "receiptNo": "R261210-0005",
+    "name": "B1",
+    "kind": "method",
+    "delta": 0,
+    "method": "cash",
+    "from": "cash",
+    "to": "promptpay",
+    "moved": 360,
+    "before": 360,
+    "after": 360,
+    "reason": "ลูกค้าโอนแทน",
+    "by": "c",
+    "approver": "ผู้จัดการ",
+    "at": 1796885375677,
+    "shiftId": "shdnvf3cgz",
+    "training": false
+   },
+   {
+    "id": "ac5wt9z81",
+    "no": "A261210-0004",
+    "payId": "pyd3dbltu",
+    "receiptNo": "R261210-0006",
+    "name": "B2",
+    "kind": "amount",
+    "delta": -30,
+    "method": "promptpay",
+    "before": 190,
+    "after": 160,
+    "reason": "ส่วนลดเพิ่ม",
+    "by": "c",
+    "approver": "ผู้จัดการ",
+    "at": 1796885375682,
+    "shiftId": "shdnvf3cgz",
+    "training": false
+   }
+  ],
+  "menu": [
+   {
+    "id": "x1",
+    "no": null,
+    "cat": "rec",
+    "name": "หมูกรอบ",
+    "station": "kitchen",
+    "price": 179,
+    "choices": [
+     "ผัดพริกเกลือ",
+     "ผัดพริกแกง",
+     "ผัดกระเพรา",
+     "ผัดคะน้า",
+     "ผัดพริกเผา",
+     "ผัดผงกะหรี่",
+     "ผัดเห็ดรวม",
+     "หมูกรอบเปล่า"
+    ]
+   },
+   {
+    "id": "x2",
+    "no": null,
+    "cat": "rec",
+    "name": "สัปปะรดชีส",
+    "station": "kitchen",
+    "price": 129
+   },
+   {
+    "id": "x3",
+    "no": null,
+    "cat": "rec",
+    "name": "กุ้งราดซอสมะขาม",
+    "station": "kitchen",
+    "price": 179
+   },
+   {
+    "id": "x4",
+    "no": null,
+    "cat": "rec",
+    "name": "กุ้งผัดพริกเกลือ",
+    "station": "kitchen",
+    "price": 179
+   },
+   {
+    "id": "x5",
+    "no": null,
+    "cat": "rec",
+    "name": "เย็นตาโฟ",
+    "station": "kitchen",
+    "variants": [
+     {
+      "label": "ถ้วย",
+      "price": 159
+     },
+     {
+      "label": "หม้อไฟ",
+      "price": 229
+     }
+    ]
+   }
+  ],
+  "shifts": [
+   {
+    "id": "shdnvf3cgz",
+    "openedAt": 1796885375620,
+    "openedBy": "c",
+    "float": 1000
+   }
+  ]
+ },
+ "expected": {
+  "days": {
+   "2026-12-10": {
+    "bills": 5,
+    "voided": 1,
+    "net": 1440,
+    "by_method": {
+     "cash": 630,
+     "promptpay": 810
+    }
+   }
+  },
+  "items": {
+   "ไส้ย่าง": {
+    "qty": 7,
+    "net": 822.35
+   },
+   "เบียร์": {
+    "qty": 6,
+    "net": 513.53
+   },
+   "ข้าวเหนียว": {
+    "qty": 7,
+    "net": 134.12
+   }
+  },
+  "receipts": [
+   {
+    "receiptNo": "R261210-0001",
+    "net": 510,
+    "method": "cash",
+    "voided": false,
+    "training": false
+   },
+   {
+    "receiptNo": "R261210-0002",
+    "net": 290,
+    "method": "promptpay",
+    "voided": false,
+    "training": false
+   },
+   {
+    "receiptNo": "R261210-0003",
+    "net": 0,
+    "method": "cash",
+    "voided": true,
+    "training": false
+   },
+   {
+    "receiptNo": "R261210-0004",
+    "net": 120,
+    "method": "cash",
+    "voided": false,
+    "training": false
+   },
+   {
+    "receiptNo": "R261210-0005",
+    "net": 360,
+    "method": "promptpay",
+    "voided": false,
+    "training": false
+   },
+   {
+    "receiptNo": "R261210-0006",
+    "net": 160,
+    "method": "promptpay",
+    "voided": false,
+    "training": false
+   },
+   {
+    "receiptNo": "T261210-0001",
+    "net": 1200,
+    "method": "cash",
+    "voided": false,
+    "training": true
+   }
+  ]
+ }
+}

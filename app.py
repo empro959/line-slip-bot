@@ -741,6 +741,9 @@ def init_db():
             )
         """)
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS recon_pending_uk ON recon_pending(group_id, date_iso)")
+        # ตาราง OAuth ของตัวเชื่อม MCP (เก็บแค่ hash) — สร้างเสมอแม้ MCP ปิด ให้ db_export ครบตาราง
+        import mcp_server
+        mcp_server.create_tables(conn, USE_PG)
         conn.commit()
 try:
     _ensure_init()
@@ -8296,7 +8299,7 @@ def api_slip_daily():
 _MIGRATE_TABLES = ["meta", "groups", "slips", "reservations",
                    "payable_bills", "payable_payments",
                    "dining_bills", "dining_pairs", "image_misses",
-                   "recon_pending"]
+                   "recon_pending", "mcp_oauth_client", "mcp_oauth_grant"]
 
 
 def _db_all_tables() -> list:
@@ -8372,6 +8375,15 @@ def api_push_owner():
         return {"ok": True, "sent": sent, "total": len(ADMIN_USER_IDS), "errors": errors}
     except Exception as e:
         return {"ok": False, "error": str(e)[:120]}
+
+
+# ── ตัวเชื่อม MCP ให้ Claude อ่านข้อมูลร้าน (อ่านอย่างเดียว · ปิดอยู่จนกว่าจะตั้ง MCP_ENABLED + MCP_OWNER_PASSWORD) ──
+import mcp_server  # noqa: E402
+MCP = mcp_server.register(
+    app, db=_db, tz=TZ, use_pg=USE_PG, storage_desc=STORAGE_DESC, sync_url=SYNC_URL,
+    slip_groups=lambda: _slip_allow() or SLIP_GROUPS,
+    payable_groups=lambda: [g for g in PAYABLE_GROUPS if _payable_account_key(g) == g],
+    payable_outstanding=_payable_outstanding)
 
 
 if __name__ == "__main__":
