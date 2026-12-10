@@ -8299,7 +8299,7 @@ def api_slip_daily():
 _MIGRATE_TABLES = ["meta", "groups", "slips", "reservations",
                    "payable_bills", "payable_payments",
                    "dining_bills", "dining_pairs", "image_misses",
-                   "recon_pending", "mcp_oauth_client", "mcp_oauth_grant"]
+                   "recon_pending", "mcp_oauth_client", "mcp_oauth_grant", "mcp_change"]
 
 
 def _db_all_tables() -> list:
@@ -8378,12 +8378,133 @@ def api_push_owner():
 
 
 # ── ตัวเชื่อม MCP ให้ Claude อ่านข้อมูลร้าน (อ่านอย่างเดียว · ปิดอยู่จนกว่าจะตั้ง MCP_ENABLED + MCP_OWNER_PASSWORD) ──
+# ══ ตัวเชื่อม MCP: ตัวทำจริงของใบเสนอที่เจ้าของกดยืนยันแล้ว (mcp_write.py) ══
+# ใช้ฟังก์ชันเดิมของบอททั้งหมด — กติกาเดียวกับที่พนักงานพิมพ์ใน LINE (กันจองซ้ำ · ตัดบิลเจ้าหนี้ · การ์ดคอนเฟิร์ม)
+_MCP_BY = "Claude (เจ้าของยืนยัน)"
+
+
+def _mcp_payable_groups():
+    return [g for g in PAYABLE_GROUPS if _payable_account_key(g) == g]
+
+
+def _mcp_payable_group(n):
+    groups = _mcp_payable_groups()
+    if not 1 <= int(n) <= len(groups):
+        raise ValueError(f"ไม่พบเจ้าหนี้บัญชี {n}")
+    return groups[int(n) - 1]
+
+
+def _mcp_resv_dt(resv_date: str, hhmm: str) -> str:
+    d = date.fromisoformat(resv_date)
+    return f"{d.day}/{d.month} {hhmm}".strip()
+
+
+def _mcp_tell(group_id, text):
+    """แจ้งกลุ่มที่คอนเฟิร์มจองว่ามีการแก้จาก Claude — ส่งไม่ได้ไม่ทำให้การแก้ล้ม (บันทึกแล้ว)"""
+    if not group_id:
+        return False
+    try:
+        _push(group_id, TextSendMessage(text=text))
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f"[mcp] แจ้งกลุ่ม {group_id} ไม่ได้: {e}", flush=True)
+        return False
+
+
+def _mcp_resv_add(p):
+    info = {"customer": p["customer"], "people": p["people"], "resv_date": p["resv_date"],
+            "time_hhmm": p["time_hhmm"], "table": p.get("table") or None, "note": p.get("note") or None,
+            "datetime": _mcp_resv_dt(p["resv_date"], p["time_hhmm"])}
+    dup = _find_dup_reservation(info)
+    if dup:
+        raise ValueError(f"ซ้ำกับการจอง #{dup['id']} ที่มีอยู่แล้ว — ไม่บันทึกซ้ำ")
+    is_adv = info["resv_date"] > datetime.now(TZ).date().isoformat()
+    dest = BAR_GROUP_ID if is_adv else STAFF_GROUP_ID
+    if not dest:
+        raise ValueError("ยังไม่ได้ตั้งกลุ่มคอนเฟิร์มจอง (BAR_GROUP_ID/STAFF_GROUP_ID)")
+    rid = save_reservation("mcp", _MCP_BY, info, "(จอง ผ่าน Claude)", dest)
+    head = "📅 จองล่วงหน้า" if is_adv else "🔔 จองโต๊ะ"
+    detail = _resv_detail_lines(info) + _resv_clash_warn(rid)
+    try:
+        _push(dest, [TextSendMessage(text=f"{head}ใหม่ #{rid}\nจาก {_MCP_BY}\n─────────────────\n{detail}"),
+                     _resv_confirm_card(rid, head)])
+        sent = "ส่งการ์ดให้" + ("กลุ่มบาร์น้ำ" if is_adv else "กลุ่ม staff") + "คอนเฟิร์มแล้ว"
+    except Exception as e:  # noqa: BLE001
+        print(f"[mcp] ส่งการ์ดจอง #{rid} ไม่ได้: {e}", flush=True)
+        sent = "⚠️ ส่งการ์ดเข้ากลุ่มไม่ได้ — ให้พนักงานคอนเฟิร์มเอง"
+    return f"บันทึกจอง #{rid} แล้ว · {sent}"
+
+
+def _mcp_resv_update(p):
+    rid, f = int(p["id"]), p["fields"]
+    r = get_reservation(rid)
+    if not r:
+        raise ValueError(f"ไม่พบการจอง #{rid}")
+    if (r.get("status") or "") == "CANCELLED":
+        raise ValueError(f"การจอง #{rid} ถูกยกเลิกไปแล้ว")
+    sets, vals = [], []
+    for k, col in (("customer", "customer"), ("people", "people"), ("table", "table_no"), ("note", "note")):
+        if k in f:
+            sets.append(f"{col}=?")
+            vals.append(f[k] or None)
+    if "resv_date" in f or "time_hhmm" in f:
+        old_t = re.search(r"\d{1,2}[:.]\d{2}", r.get("resv_datetime") or "")
+        rd = f.get("resv_date") or r.get("resv_date")
+        tm = f.get("time_hhmm") or (old_t.group(0).replace(".", ":") if old_t else "")
+        if not rd:
+            raise ValueError("การจองเดิมไม่มีวันที่ — ต้องใส่ date ด้วย")
+        sets += ["resv_date=?", "resv_datetime=?"]
+        vals += [rd, _mcp_resv_dt(rd, tm)]
+    with _db() as conn:
+        conn.execute(f"UPDATE reservations SET {', '.join(sets)} WHERE id=?", tuple(vals + [rid]))
+        conn.commit()
+    new = get_reservation(rid)
+    told = _mcp_tell(new.get("notify_group_id"),
+                     f"✏️ แก้จอง #{rid} ({_MCP_BY})\n─────────────────\n{_resv_detail_lines(new)}{_resv_clash_warn(rid)}")
+    return f"แก้จอง #{rid} แล้ว" + (" · แจ้งกลุ่มแล้ว" if told else "")
+
+
+def _mcp_resv_cancel(p):
+    rid = int(p["id"])
+    r = get_reservation(rid)
+    if not r:
+        raise ValueError(f"ไม่พบการจอง #{rid}")
+    if not cancel_reservation(rid, by=_MCP_BY):
+        raise ValueError(f"การจอง #{rid} ถูกยกเลิกไปแล้ว")
+    why = f"\nเหตุผล: {p['reason']}" if p.get("reason") else ""
+    told = _mcp_tell(r.get("notify_group_id"),
+                     f"❌ ยกเลิกจอง #{rid} ({_MCP_BY}){why}\n─────────────────\n{_resv_detail_lines(r)}")
+    return f"ยกเลิกจอง #{rid} แล้ว" + (" · แจ้งกลุ่มแล้ว" if told else "")
+
+
+def _mcp_payable_bill(p):
+    g = _mcp_payable_group(p["account"])
+    if _payable_bill_exists(g, p["date"], p["amount"]):
+        raise ValueError(f"มีบิลวันที่ {p['date']} ยอด {p['amount']:,.2f} อยู่แล้ว — ไม่บันทึกซ้ำ")
+    save_payable_bill(g, p["amount"], note=(p.get("note") or None), doc_date=p["date"])
+    return (f"บันทึกบิล {p['amount']:,.2f} วันที่ {p['date']} แล้ว · ค้างจ่ายรวม "
+            f"{_payable_outstanding(g):,.2f}")
+
+
+def _mcp_payable_payment(p):
+    g = _mcp_payable_group(p["account"])
+    fors = p.get("for") or None
+    allocated, _settled, note = _payable_settle(g, fors, p["amount"], from_memo=bool(fors))
+    save_payable_payment(g, p["amount"], sender=_MCP_BY, doc_date=p["date"],
+                         allocated=allocated, settle_note=note)
+    tie = (f"ตัดบิล {note} ({allocated:,.2f})" if allocated > 0.01
+           else "ยังไม่ได้ผูกกับบิลใบไหน (เลือกไม่ได้/ไม่พบบิลที่ระบุ) — ยอดค้างรวมถูกต้องแล้ว")
+    return f"บันทึกจ่าย {p['amount']:,.2f} แล้ว · {tie} · ค้างจ่ายรวม {_payable_outstanding(g):,.2f}"
+
+
 import mcp_server  # noqa: E402
 MCP = mcp_server.register(
     app, db=_db, tz=TZ, use_pg=USE_PG, storage_desc=STORAGE_DESC, sync_url=SYNC_URL,
     slip_groups=lambda: _slip_allow() or SLIP_GROUPS,
-    payable_groups=lambda: [g for g in PAYABLE_GROUPS if _payable_account_key(g) == g],
-    payable_outstanding=_payable_outstanding)
+    payable_groups=_mcp_payable_groups,
+    payable_outstanding=_payable_outstanding,
+    appliers={"resv_add": _mcp_resv_add, "resv_update": _mcp_resv_update, "resv_cancel": _mcp_resv_cancel,
+              "payable_bill": _mcp_payable_bill, "payable_payment": _mcp_payable_payment})
 
 
 if __name__ == "__main__":

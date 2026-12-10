@@ -199,7 +199,7 @@ class PosTools:
         for m in self.loader(("menu",)).get("menu") or []:
             if q and q not in str(m.get("name") or "").lower():
                 continue
-            rows.append({"name": m.get("name"), "no": m.get("no"), "cat": m.get("cat"), "price": m.get("price"),
+            rows.append({"id": m.get("id"), "name": m.get("name"), "no": m.get("no"), "cat": m.get("cat"), "price": m.get("price"),
                          "variants": m.get("variants"), "sold_out": bool(m.get("soldOut")), "off": bool(m.get("off"))})
         return {"count": len(rows), "menu": rows[:500]}
 
@@ -250,3 +250,26 @@ def pg_source(url, psycopg2):
             c.close()
 
     return loader, archive
+
+
+def pg_menu_writer(url, psycopg2):
+    """ตัวทำจริงของ propose_pos_menu — เรียกฟังก์ชัน public.mcp_menu_set ในฐาน POS
+    (saiyangsoi4-pos/supabase/mcp-writer.sql · role mcp_writer เรียกได้แค่ฟังก์ชันนี้ตัวเดียว)
+    ฟังก์ชันล็อกแถว pos_doc (FOR UPDATE) แก้เฉพาะเมนูตัวนั้น เพิ่ม rev + ลง pos_audit
+    → เครื่อง POS ที่เปิดอยู่เห็น rev เปลี่ยนแล้วดึงใหม่เองภายใน ~2 วินาที (store.js) · คิวค้างในเครื่องเล่นซ้ำบนข้อมูลใหม่"""
+    def apply(p):
+        c = psycopg2.connect(url, connect_timeout=10, options="-c statement_timeout=15000")
+        try:
+            with c.cursor() as cur:
+                cur.execute("SELECT public.mcp_menu_set(%s, %s, %s, %s)",
+                            (p["item_id"], p.get("price"), p.get("sold_out"), "Claude (เจ้าของยืนยัน)"))
+                r = cur.fetchone()[0]
+            c.commit()
+        finally:
+            c.close()
+        r = r if isinstance(r, dict) else json.loads(r)
+        if not r.get("ok"):
+            raise ValueError({"not_found": "ไม่พบเมนูนี้ใน POS แล้ว", "variants": "เมนูนี้มีหลายแบบราคา แก้ที่หน้า POS",
+                              "bad_price": "ราคาไม่ถูกต้อง", "nothing": "ไม่มีอะไรให้แก้"}.get(r.get("error"), str(r.get("error"))))
+        return f"แก้เมนู {r.get('name')} ใน POS แล้ว ({r.get('detail')})"
+    return apply
