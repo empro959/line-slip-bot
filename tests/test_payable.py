@@ -5587,6 +5587,29 @@ class TestResolveSlipDatetime(PayableTestCase):
     def _now(self):
         return datetime.now(app.TZ).strftime("%Y-%m-%dT%H:%M:%S")
 
+    def test_text_beats_swapped_ai_date_inside_window(self):
+        """11 ธ.ค. 69: AI สลับวัน/เดือนแล้วยังอยู่ในกรอบ 120 วัน → ต้องเชื่อตัวอักษรบนสลิป"""
+        d = datetime.now(app.TZ) - timedelta(days=1)
+        if d.day > 12 or d.day == d.month:
+            self.skipTest("วันนี้สลับวัน/เดือนไม่ได้")
+        swapped = f"{d.year}-{d.day:02d}-{d.month:02d}T14:05:33"
+        txt = f"{d.day}/{d.month}/{(d.year + 543) % 100} 14:05:33"
+        info = {"datetime": swapped, "datetime_text": txt}
+        kept = app.resolve_slip_datetime(info)
+        self.assertEqual(kept, d.strftime("%Y-%m-%d") + "T14:05:33")
+
+    def test_text_without_time_keeps_ai_time(self):
+        d = datetime.now(app.TZ) - timedelta(days=1)
+        info = {"datetime": "2023-10-08T23:58:00",
+                "datetime_text": f"{d.day} ธ.ค. 69" if d.month == 12 else d.strftime("%d/%m/%Y")}
+        kept = app.resolve_slip_datetime(info)
+        self.assertEqual(kept, d.strftime("%Y-%m-%d") + "T23:58:00")
+
+    def test_same_date_text_does_not_touch_ai_value(self):
+        now = self._now()
+        info = {"datetime": now, "datetime_text": "อ่านไม่ออก"}
+        self.assertEqual(app.resolve_slip_datetime(info), now)
+
     def test_sane_date_passes_through_untouched(self):
         info = {"datetime": self._now()}
         kept = app.resolve_slip_datetime(info)

@@ -1458,6 +1458,18 @@ def resolve_slip_datetime(info: dict, image_bytes=None, dining=False, reread=Non
     reread = ฉีดได้ (เทส) · ค่าตั้งต้นคือ extract_slip_info ตัวจริง
     ตั้ง info['_dt_rejected'] ไว้ให้ build_verdict บอกคนอ่านว่า 'ทำไมช่องวันที่ว่าง' — ห้ามทิ้งเงียบ"""
     raw = info.get("datetime")
+    # 🪤 11 ธ.ค. 69: ของเดิมใช้ตัวอักษรเฉพาะตอนค่าจาก AI 'ไม่สมเหตุผล' (เกิน SLIP_DT_MAX_DAYS)
+    #   แต่ AI สลับวัน/เดือนแล้วยังอยู่ในกรอบได้ (สลิป '8/12/69' → 2026-08-12 ห่างแค่ 4 เดือน)
+    #   = ผ่านตาข่ายเงียบๆ → ตัวอักษรบนสลิปแกะได้และสมเหตุผล ให้ชนะ AI เสมอ (แบบเดียวกับ _doc_date_of)
+    _txt = info.get("datetime_text")
+    from_text = _parse_slip_dt_text(_txt)
+    if from_text and ":" not in str(_txt) and raw and len(str(raw)) >= 16:
+        _t = str(raw)[11:19]                                   # ตัวอักษรไม่มีเวลา → ใช้เวลาจาก AI
+        from_text = from_text[:10] + "T" + (_t if len(_t) == 8 else _t[:5] + ":00")
+    if from_text and _sane_slip_dt(from_text) and from_text[:10] != str(raw or "")[:10]:
+        print(f"[slip] วันที่: AI แปลงได้ {raw!r} แต่ตัวอักษรบนสลิป {_txt!r} = {from_text!r} → ใช้ตัวอักษร",
+              flush=True)
+        info["datetime"] = raw = from_text
     if raw and not _sane_slip_dt(raw):
         # ด่านถูกสุดก่อน: โค้ดแปลงจากตัวอักษรที่ AI ลอกมา (ไม่ต้องเรียก AI ซ้ำ)
         from_text = _parse_slip_dt_text(info.get("datetime_text"))
