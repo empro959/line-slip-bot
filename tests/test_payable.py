@@ -7105,3 +7105,31 @@ class TestPayableMemoDateBeatsAi(TestPayableImagePathLeavesTrace):
                               "ref_number": "R-memo-2", "memo": f"ไส้ ({_dm(_d(1))})"})
         self.assertIn("ไม่พบบิลค้างของวันที่", reply)
         self.assertIn("ย้ายจ่าย 1,258 ไปบิล", reply)
+
+
+class TestPayableDocDateFromText(PayableTestCase):
+    """🪤 เคสจริง 10 ธ.ค. 69: บิลพิมพ์ '10/12/2569' แต่ AI ได้ 2026-10-12 (สลับวัน/เดือน)"""
+
+    def _swap(self, iso):
+        d = datetime.strptime(iso, "%Y-%m-%d").date()
+        return f"{d.year}-{d.day:02d}-{d.month:02d}"
+
+    def test_text_beats_swapped_ai_date(self):
+        real = _d(1)
+        d = datetime.strptime(real, "%Y-%m-%d").date()
+        info = {"doc_date": self._swap(real), "doc_date_text": f"{d.day}/{d.month}/{d.year + 543} 09:52"}
+        self.assertEqual(app._doc_date_of(info), real)
+
+    def test_no_text_falls_back_to_ai(self):
+        self.assertEqual(app._doc_date_of({"doc_date": _d(2)}), _d(2))
+        self.assertEqual(app._doc_date_of({"doc_date": _d(2), "doc_date_text": "อ่านไม่ออก"}), _d(2))
+
+    def test_resolve_uses_text_so_no_far_warning_and_no_pro_call(self):
+        real = _d(1)
+        d = datetime.strptime(real, "%Y-%m-%d").date()
+        calls = []
+        info = {"doc_date": self._swap(real), "doc_date_text": f"{d.day:02d}/{d.month:02d}/{d.year + 543}"}
+        got, far = app.resolve_bill_doc_date(info, b"x", reread=lambda b, retry=False: calls.append(1) or {})
+        self.assertEqual(got, real)
+        self.assertIsNone(far)
+        self.assertEqual(calls, [])

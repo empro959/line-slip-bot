@@ -892,7 +892,7 @@ def extract_payable_doc(image_bytes: bytes, retry: bool = False) -> dict:
     prompt = (
         f"รูปนี้อยู่ในกลุ่มซื้อ-ขายระหว่างร้านอาหารกับร้านขายเครื่องดื่ม/สุรา ({PAYABLE_VENDOR}) "
         "ช่วยดูว่าเป็นเอกสารแบบไหน แล้วตอบ JSON เท่านั้น ไม่มีข้อความอื่น:\n\n"
-        '{"doc_type":"bill","amount":0.00,"ref_number":null,"sender":null,"receiver":null,"vendor":null,"doc_date":null,"pay_for_date":null,"memo":null}\n\n'
+        '{"doc_type":"bill","amount":0.00,"ref_number":null,"sender":null,"receiver":null,"vendor":null,"doc_date":null,"doc_date_text":null,"pay_for_date":null,"memo":null}\n\n'
         "doc_type:\n"
         "  - 'payment' = สลิปโอนเงินผ่านแอปธนาคาร (มี 'โอนเงินสำเร็จ'/ผู้โอน→ผู้รับ/เลขที่รายการ/จำนวนเงิน) "
         "⚠️ ถือเป็น payment 'เสมอ' แม้มีโน้ต/ข้อความเขียนกำกับ เช่น '(6/6) ค้าง 14,153' (โน้ตพวกนี้ไม่ทำให้เป็นบิล)\n"
@@ -930,6 +930,8 @@ def extract_payable_doc(image_bytes: bytes, retry: bool = False) -> dict:
         "ห้ามเอามาเป็น receiver เด็ดขาด\n"
         "doc_date: 'วันที่ล่าสุด/วันที่ออกเอกสารใบนี้' (บิล=วันที่ออกบิล, สลิป=วันที่โอน) แปลงเป็น ค.ศ. YYYY-MM-DD "
         "(พ.ศ. เช่น 2569 = ค.ศ. 2026 ให้ลบ 543). "
+        "doc_date_text: วันที่เดียวกันนั้น 'ลอกตัวอักษรตามที่พิมพ์บนเอกสาร' ไม่ต้องแปลง เช่น '10/12/2569' หรือ '9 ธ.ค. 69' "
+        "(โค้ดจะแปลงเองอีกชั้น); ไม่เห็นใส่ null. "
         # เคสจริง 13 ก.ย. 26: สลิป '13 ก.ย. 69' ถูกอ่านเป็น 2026-07-13 → เงินจ่ายไปโผล่ในบัญชีหนี้
         #   วันที่ 13/07 ก่อนบิลที่มันจ่าย (5/9) เกือบ 2 เดือน · ก.ย. กับ ก.ค. ต่างกันตัวเดียว
         + '  📅 **ตารางเดือนไทย — เทียบทีละตัว ห้ามเดาจากตัวอักษรแรก**\\n     ม.ค.=01 · ก.พ.=02 · มี.ค.=03 · เม.ย.=04 · พ.ค.=05 · มิ.ย.=06 · ก.ค.=07 · ส.ค.=08 · ก.ย.=09 · ต.ค.=10 · พ.ย.=11 · ธ.ค.=12\\n     ⚠️ คู่ที่สลับกันบ่อยเพราะต่างกันตัวเดียว — ต้องอ่านตัวที่ 2 ให้ชัดก่อนตอบ:\\n       **ก.ย.(09) ↔ ก.ค.(07)** · **พ.ค.(05) ↔ พ.ย.(11)** · **มี.ค.(03) ↔ มิ.ย.(06)** · ม.ค.(01) ↔ มี.ค.(03)\\n' + 
@@ -2864,6 +2866,23 @@ def _sane_doc_date(doc_date):
     return doc_date
 
 
+def _doc_date_of(info: dict):
+    """วันที่บนบิล/สลิปเจ้าหนี้ → YYYY-MM-DD ที่ผ่าน _sane_doc_date · โค้ดแปลงจากตัวอักษรก่อน AI
+
+    🪤 เคสจริง 10 ธ.ค. 69 10:43: บิลดวงใจพิมพ์ '10/12/2569' ชัดเจน ยอด 12,576
+      AI แปลงเป็น 2026-10-12 (สลับวัน/เดือนแบบฝรั่ง) · ตัวเก่งอ่านซ้ำก็ได้วันเดิม → การ์ดเตือน 'ห่าง 59 วัน'
+      ตระกูลเดียวกับเคส 14/11/2569 (→ 2026-10-11) และเคสโน้ต '9/12' (→ 2026-09-12)
+      การ 'อ่าน' ไม่ผิด ที่ผิดคือการ 'แปลง' → ให้ AI ลอกตัวอักษร แล้วโค้ดแปลงแบบ วัน/เดือน ไทยเสมอ
+    ตัวอักษรแกะไม่ออก/ไม่สมเหตุผล → ถอยไปใช้ doc_date ของ AI ตามเดิม"""
+    iso = _parse_slip_dt_text(info.get("doc_date_text"))
+    from_text = _sane_doc_date(iso[:10]) if iso else None
+    from_ai = _sane_doc_date(info.get("doc_date"))
+    if from_text and from_ai and from_text != from_ai:
+        print(f"[payable] วันบนเอกสาร: AI แปลงได้ {from_ai} แต่ตัวอักษร {info.get('doc_date_text')!r} "
+              f"= {from_text} → ใช้ค่าจากตัวอักษร", flush=True)
+    return from_text or from_ai
+
+
 def resolve_bill_doc_date(info: dict, image_bytes=None, reread=None):
     """วันที่บนบิลซื้อ — ผ่านตาข่ายเดิมก่อน แล้วค่อยดูว่า 'ห่างจากวันนี้ผิดปกติ' ไหม
 
@@ -2877,7 +2896,7 @@ def resolve_bill_doc_date(info: dict, image_bytes=None, reread=None):
        (ทิ้งวันที่ = เงียบๆ กลายเป็นวันนี้ ซึ่งผิดพอกันแต่ไม่มีใครรู้)
     คืน (doc_date, far_days|None) · far_days มีค่า = ต้องเตือน
     reread = ฉีดได้ (เทส) · ค่าตั้งต้นคือ extract_payable_doc ตัวจริง"""
-    doc_date = _sane_doc_date(info.get("doc_date"))
+    doc_date = _doc_date_of(info)
     if not doc_date:
         return None, None
 
@@ -2891,7 +2910,7 @@ def resolve_bill_doc_date(info: dict, image_bytes=None, reread=None):
     if far <= PAYABLE_DATE_NEAR_DAYS or not image_bytes:
         return doc_date, (far if far > PAYABLE_DATE_NEAR_DAYS else None)
     try:
-        d2 = _sane_doc_date(((reread or extract_payable_doc)(image_bytes, retry=True) or {}).get("doc_date"))
+        d2 = _doc_date_of((reread or extract_payable_doc)(image_bytes, retry=True) or {})
         if d2 and d2 != doc_date and _far(d2) <= PAYABLE_DATE_NEAR_DAYS:
             print(f"[payable] วันบนบิล: รอบแรกอ่าน {doc_date} (ห่าง {far} วัน) → "
                   f"โมเดลแรงอ่าน {d2} ใกล้กว่า → ใช้ค่าใหม่", flush=True)
@@ -3940,7 +3959,7 @@ def _process_payable_image(event, group_id: str):
         if not _payable_payee_ok(info):
             info = _payable_recheck_payee(info, image_bytes, group_id)   # อ่านซ้ำด้วยตัวเก่งก่อนปฏิเสธ
             amount   = float(info.get("amount") or 0) or amount
-            doc_date = _sane_doc_date(info.get("doc_date")) or doc_date
+            doc_date = _doc_date_of(info) or doc_date
         if not _payable_payee_ok(info):
             record_image_miss(acct, "payable_other_payee")
             _amt_txt = f"{amount:,.2f}"
