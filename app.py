@@ -949,13 +949,34 @@ def extract_payable_doc(image_bytes: bytes, retry: bool = False) -> dict:
     return _parse_gemini_json(response, {"doc_type": "other", "amount": 0})
 
 
+def _ledger_date(info: dict):
+    """วันที่บนสมุดจดมือ → YYYY-MM-DD · โค้ดแปลงจากตัวอักษร (date_text) ก่อน ค่อยใช้ที่ AI แปลง
+
+    🪤 11 ธ.ค. 69: ตระกูลเดียวกับบิล '10/12/2569' → AI ได้ 2026-10-12 (สลับวัน/เดือนแบบฝรั่ง)
+      สมุดจดเขียน '10/12' → ถ้า AI สลับ = เอายอดไปเทียบ POS ผิดวันทั้งใบ
+    ตัวอักษรแกะได้และสมเหตุผล = ชนะ AI เสมอ · แกะไม่ออก = ใช้ค่าของ AI เหมือนเดิม"""
+    txt = info.get("date_text")
+    from_text = None
+    if txt:
+        t = str(txt).translate(str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789"))
+        m = re.search(r"\d{1,2}/\d{1,2}(?:/\d{2,4})?", t)
+        from_text = _sane_doc_date(_parse_thai_date(m.group(0))) if m else None
+        if not from_text:
+            from_text = _sane_doc_date((_parse_slip_dt_text(t) or "")[:10] or None)
+    from_ai = _sane_doc_date(info.get("date"))
+    if from_text and from_ai and from_text != from_ai:
+        print(f"[recon] วันที่สมุดจด: AI แปลงได้ {from_ai} แต่ตัวอักษร {txt!r} = {from_text} → ใช้ตัวอักษร",
+              flush=True)
+    return from_text or from_ai
+
+
 def extract_ledger(image_bytes: bytes) -> dict:
     """อ่าน 'สมุดจดมือรายวัน' (ลายมือ) → ดึงเฉพาะยอดสรุปรับของวัน: สด/โอน/บัตร + วันที่
     คืน JSON {is_ledger, date, cash, transfer, card} — is_ledger=false ถ้าไม่ใช่สมุด (ใบ POS พิมพ์/สลิป/รูปอื่น)"""
     prompt = (
         "รูปนี้อยู่ในกลุ่มสรุปบัญชีร้านอาหาร อาจเป็น 'สมุดบัญชีรายวันเขียนด้วยลายมือ' หรืออย่างอื่น (ใบ POS พิมพ์/ใบเสร็จ/สลิปโอนธนาคาร/รูปทั่วไป)\n"
         "ตอบ JSON เท่านั้น ไม่มีข้อความอื่น:\n"
-        '{"is_ledger":true,"saw":null,"date":null,"cash":null,"transfer":null,"card":null}\n\n'
+        '{"is_ledger":true,"saw":null,"date":null,"date_text":null,"cash":null,"transfer":null,"card":null}\n\n'
         "is_ledger:\n"
         # 🪤 เคสจริง 15 ก.ย. 26 23:1x: ของที่เขียนไว้รอบก่อน ("ต้องเห็นคอลัมน์ 'รับ' ที่มี 'สด' กับ 'โอน'
         #   จริงๆ ไม่งั้นไม่ใช่สมุดจด") **รัดแน่นเกินไป** → สมุดจดของจริงถูกคัดออก 3 ใบติด
@@ -975,6 +996,7 @@ def extract_ledger(image_bytes: bytes) -> dict:
         "หน้าตาคือ **รายการสินค้าเป็นแถวๆ ยาวๆ พร้อมจำนวน** (เช่น ชื่อของ + จำนวนขวด/ลัง) "
         "ไม่มีช่องสรุป 'รับ สด/โอน' ของวัน · ตารางเขียนมือไม่ได้แปลว่าเป็นสมุดยอดรับ\n"
         "date: วันที่บนหน้าสมุด (มักมุมบนขวา เช่น '3/8') แปลงเป็น ค.ศ. YYYY-MM-DD (ปีปัจจุบัน 2026 ถ้าไม่ระบุ; พ.ศ.ลบ 543); อ่านไม่ได้ใส่ null\n"
+        "date_text: วันที่เดียวกันนั้น 'ลอกตัวอักษรตามที่เขียน' ไม่ต้องแปลง เช่น '3/8' หรือ '10 ธ.ค.'; อ่านไม่ได้ใส่ null\n"
         # กับดักเดียวกับ §3.19 (สลิป '13 ก.ย.' อ่านเป็น ก.ค. → ลงบัญชีผิด 2 เดือน)
         # เส้นนี้เป็นเส้นที่ 3 ที่ยังไม่ได้ปิด — เดือนผิดเดือนเดียว = ไปเทียบกับ POS ของผิดวันทั้งใบ
         "  📅 **เลขเดือนอ่านให้ชัด** — ตัวย่อไทย: ม.ค.=01 · ก.พ.=02 · มี.ค.=03 · เม.ย.=04 · พ.ค.=05 · "
@@ -1067,7 +1089,7 @@ def _process_recon_image(event, group_id):
             "ถ้าเป็นสมุดจดยอดรับ ช่วยถ่ายให้เห็นแถวสรุป 'รับ สด/โอน' ชัดๆ แล้วส่งใหม่\n"
             "ถ้าเป็นใบสั่งของ/ใบเช็คสต๊อก ไม่ต้องทำอะไร — บอทไม่เอาไปเทียบยอด")
         return
-    date_iso = _sane_doc_date(info.get("date")) or datetime.now(TZ).date().isoformat()
+    date_iso = _ledger_date(info) or datetime.now(TZ).date().isoformat()
     _f = lambda v: f"{v:,.0f}" if v is not None else "อ่านไม่ออก"
     print(f"[recon] รับเป็นสมุดจด group={group_id} วันที่={date_iso} "
           f"สด={_f(hw['cash'])} โอน={_f(hw['transfer'])} บัตร={_f(hw['card'])} "

@@ -7156,3 +7156,31 @@ class TestPayableDocDateFromText(PayableTestCase):
         self.assertEqual(got, real)
         self.assertIsNone(far)
         self.assertEqual(calls, [])
+
+
+class TestLedgerDateFromText(unittest.TestCase):
+    """11 ธ.ค. 69: วันที่บนสมุดจดมือ — ตัวอักษรชนะ AI ที่สลับวัน/เดือน"""
+
+    def _d(self, days=1):
+        return (datetime.now(app.TZ) - timedelta(days=days)).date()
+
+    def test_text_beats_swapped_ai(self):
+        d = self._d()
+        if d.day > 12 or d.day == d.month:
+            self.skipTest("วันนี้สลับวัน/เดือนไม่ได้")
+        info = {"date": f"{d.year}-{d.day:02d}-{d.month:02d}", "date_text": f"{d.day}/{d.month}"}
+        self.assertEqual(app._ledger_date(info), d.isoformat())
+
+    def test_unreadable_text_falls_back_to_ai(self):
+        d = self._d()
+        self.assertEqual(app._ledger_date({"date": d.isoformat(), "date_text": "อ่านไม่ออก"}), d.isoformat())
+        self.assertEqual(app._ledger_date({"date": d.isoformat()}), d.isoformat())
+
+    def test_thai_digits(self):
+        d = self._d()
+        th = str.maketrans("0123456789", "๐๑๒๓๔๕๖๗๘๙")
+        info = {"date": None, "date_text": f"{d.day}/{d.month}".translate(th)}
+        self.assertEqual(app._ledger_date(info), d.isoformat())
+
+    def test_nothing_readable_is_none(self):
+        self.assertIsNone(app._ledger_date({"date": None, "date_text": None}))
