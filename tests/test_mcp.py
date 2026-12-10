@@ -16,6 +16,8 @@ from flask import Flask
 import test_payable  # noqa: F401 — ตั้ง env + cwd ชั่วคราวก่อน import app
 import app
 import mcp_server
+import mcp_pos
+from test_mcp_pos import DOC as POS_DOC
 
 BASE = "https://bot.test"
 PW = "owner-pass-123"
@@ -56,7 +58,9 @@ class McpTest(unittest.TestCase):
             db=app._db, tz=app.TZ, use_pg=False, storage_desc="sqlite test", sync_url="https://dash.test/exec",
             slip_groups=lambda: ["Gslip"], payable_groups=lambda: [],
             payable_outstanding=lambda g: 0.0, enabled=enabled, password=PW, base_url=BASE,
-            now=lambda: self.clock[0], fetch=lambda url: _Resp(dash))
+            now=lambda: self.clock[0], fetch=lambda url: _Resp(dash),
+            pos=mcp_pos.PosTools(tz=app.TZ, now=lambda: self.clock[0],
+                                 loader=lambda keys: {k: POS_DOC.get(k) for k in keys}))
         fa = Flask("t")
         fa.register_blueprint(mcp_server.create_blueprint(srv))
         self.c = fa.test_client()
@@ -180,7 +184,7 @@ class McpTest(unittest.TestCase):
         init = self.call(t["access_token"], "initialize", {"protocolVersion": "2025-06-18"})
         self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
         tools = self.call(t["access_token"], "tools/list")["result"]["tools"]
-        self.assertGreaterEqual(len(tools), 8)
+        self.assertGreaterEqual(len(tools), 13)
         self.assertTrue(all(x["annotations"]["readOnlyHint"] for x in tools))
         self.assertFalse(any(x["name"].startswith(("propose", "set", "delete", "create")) for x in tools))
 

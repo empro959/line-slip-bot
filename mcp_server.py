@@ -42,8 +42,8 @@ MAX_BODY = 1024 * 1024
 LOCK_FAILS, LOCK_WINDOW = 5, 15 * 60
 
 INSTRUCTIONS = ("ร้านไส้ย่างซอย๔ · ยอดเงินเป็นบาท · วันที่เป็น ค.ศ. (YYYY-MM-DD) เวลาไทย · "
-                "เรียก system_status ก่อนรายงานตัวเลข · ยอดขาย/ค่าใช้จ่ายมาจาก dashboard (รายงาน POS ที่นำเข้าตี 1) "
-                "ส่วนสลิป/เจ้าหนี้/จองโต๊ะมาจากบอทเอด · ไม่มีข้อมูล = บอกว่าไม่มี ห้ามเดาเป็น 0 · "
+                "เรียก system_status ก่อนรายงานตัวเลข · pos_* = ใบเสร็จจริงจาก POS (สดที่สุด) · "
+                "sales_* = dashboard การเงิน (ค่าใช้จ่าย/กำไร นำเข้าตี 1) · สลิป/เจ้าหนี้/จองโต๊ะมาจากบอท LINE ไส้ย่างซอย 4 · ไม่มีข้อมูล = บอกว่าไม่มี ห้ามเดาเป็น 0 · "
                 "เครื่องมือชุดนี้อ่านอย่างเดียว แก้อะไรไม่ได้")
 
 
@@ -110,7 +110,7 @@ class McpServer:
     """ห่อทุกอย่างของตัวเชื่อม — รับของจาก app.py ผ่าน DI (ไม่ import app → ไม่วน)"""
 
     def __init__(self, *, db, tz, use_pg, storage_desc, sync_url, slip_groups, payable_groups,
-                 payable_outstanding, enabled, password, base_url, now=time.time, fetch=None):
+                 payable_outstanding, enabled, password, base_url, now=time.time, fetch=None, pos=None):
         self.db, self.tz, self.use_pg = db, tz, use_pg
         self.storage_desc, self.sync_url = storage_desc, (sync_url or "").strip()
         self.slip_groups, self.payable_groups = slip_groups, payable_groups
@@ -124,6 +124,8 @@ class McpServer:
         self._lock = threading.Lock()
         self._dash_cache = (0.0, None)
         self._tables_ready = False
+        from mcp_pos import PosTools
+        self.pos = pos or PosTools(tz=tz, now=now)
 
     # ── ตาราง OAuth (สร้างเองครั้งแรก · idempotent · ใช้ได้ทั้ง PG/SQLite) ──
     def _ensure_tables(self):
@@ -233,6 +235,13 @@ class McpServer:
             out.update(db_ok=True, latest_slip_date=r["d"], slips_total=int(r["c"] or 0))
         except Exception as e:  # noqa: BLE001
             out.update(db_ok=False, db_error=str(e)[:120])
+        out["pos_connected"] = self.pos.on
+        if self.pos.on:
+            try:
+                days = self.pos.sales({"date_from": (self._today() - timedelta(days=6)).isoformat()})["days"]
+                out.update(pos_ok=True, pos_latest_day=max(days) if days else None)
+            except Exception as e:  # noqa: BLE001
+                out.update(pos_ok=False, pos_error=str(e)[:160])
         if self.sync_url:
             try:
                 d = self._dashboard()
@@ -389,17 +398,21 @@ class McpServer:
          {"days": {"type": "integer", "description": "ย้อนหลังกี่วัน (ค่าตั้งต้น 30)"}}),
     ]
 
+    def _all_tools(self):
+        return ([(n, getattr(self, f), d, p) for n, f, d, p in self.TOOLS]
+                + [(n, getattr(self.pos, f), d, p) for n, f, d, p in self.pos.TOOLS])
+
     def tool_list(self):
         return [{"name": n, "description": d,
                  "inputSchema": {"type": "object", "properties": p, "additionalProperties": False},
                  "annotations": {"readOnlyHint": True, "openWorldHint": False}}
-                for n, _f, d, p in self.TOOLS]
+                for n, _f, d, p in self._all_tools()]
 
     def run_tool(self, name, args):
-        fn = next((f for n, f, _d, _p in self.TOOLS if n == name), None)
+        fn = next((f for n, f, _d, _p in self._all_tools() if n == name), None)
         if not fn:
             raise LookupError(f"ไม่รู้จักเครื่องมือ {name}")
-        return getattr(self, fn)(args if isinstance(args, dict) else {})
+        return fn(args if isinstance(args, dict) else {})
 
     # ══ JSON-RPC ══
     def rpc(self, msg):
@@ -555,7 +568,7 @@ def create_blueprint(srv: McpServer) -> Blueprint:
                          for k, v in p.items())
         return _page(
             f"<h1>อนุญาตให้ {html.escape(client.get('client_name') or 'Claude')} อ่านข้อมูลร้านไส้ย่างซอย๔?</h1>"
-            "<ul><li>อ่าน: ยอดขายรายวัน/เดือนจาก dashboard · สลิปโอน · เจ้าหนี้ · จองโต๊ะ · โต๊ะโอนขาด</li>"
+            "<ul><li>อ่าน: ใบเสร็จ/ยอดขาย/เมนู/กะจาก POS · ยอดขาย-กำไรจาก dashboard · สลิปโอน · เจ้าหนี้ · จองโต๊ะ · โต๊ะโอนขาด</li>"
             "<li>ทำไม่ได้: แก้ ลบ ส่งข้อความ LINE หรือเขียนอะไรทั้งสิ้น</li></ul>"
             f"<p class='muted'>ส่งกลับไปที่ <b>{html.escape(host)}</b> · ใช้ได้ 30 วัน ต่ออายุเองเมื่อใช้งาน "
             "· เปลี่ยน MCP_OWNER_PASSWORD หรือปิด MCP_ENABLED ที่ Render = ตัดการเชื่อม</p>"
@@ -625,6 +638,13 @@ def create_blueprint(srv: McpServer) -> Blueprint:
 
 def register(app, **deps):
     """เรียกจาก app.py — env อ่านที่นี่ที่เดียว"""
+    from mcp_pos import PosTools, pg_source
+    pos_url = os.environ.get("POS_DATABASE_URL", "").strip()
+    loader = archive = None
+    if pos_url:
+        import psycopg2
+        loader, archive = pg_source(pos_url, psycopg2)
+    deps.setdefault("pos", PosTools(tz=deps["tz"], now=time.time, loader=loader, archive=archive))
     srv = McpServer(
         enabled=os.environ.get("MCP_ENABLED", "").strip() in ("1", "true", "yes"),
         password=os.environ.get("MCP_OWNER_PASSWORD", ""),
