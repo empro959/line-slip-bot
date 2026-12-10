@@ -86,6 +86,7 @@ class McpWriteTest(unittest.TestCase):
         r = self.c.get(f"/mcp/confirm/{out['change_id']}")
         self.assertEqual(r.status_code, 200)
         self.assertIn("คุณเอ", r.get_data(as_text=True))
+        self.assertIn("กำลังทำ", r.get_data(as_text=True))          # กดแล้วต้องเห็นว่ากำลังทำ ไม่ใช่หน้านิ่ง
         self.assertEqual(self.count("reservations"), 0)
 
     def test_wrong_password_does_nothing(self):
@@ -240,6 +241,20 @@ class McpWriteTest(unittest.TestCase):
         self.confirm(out["change_id"])
         self.assertEqual(self.menu_calls, [{"item_id": item["id"], "name": item["name"], "price": 199.0,
                                             "sold_out": True}])
+
+    def test_system_error_is_reported_on_page(self):
+        """ต่อฐาน POS ไม่ได้ (เคสจริง 10/12/2569: ชื่อฐานใน URL พิมพ์ผิด) → หน้าบอกเหตุผล + ให้เสนอใหม่"""
+        srv = self.make(pos_menu=True)
+        def boom(_p):
+            raise RuntimeError('database "postgre" does not exist')
+        srv.writes.appliers["pos_menu"] = boom
+        item = next(m for m in POS_DOC["menu"] if not m.get("variants"))
+        cid = self.tool("propose_pos_menu", {"item_id": item["id"], "sold_out": True})["change_id"]
+        page = self.confirm(cid).get_data(as_text=True)
+        self.assertIn("ทำไม่สำเร็จ", page)
+        self.assertIn("postgre", page)
+        self.assertIn("เสนอใหม่", page)
+        self.assertEqual(self.tool("get_change_status", {"change_id": cid})["status"], "failed")
 
     def test_rpc_call_returns_confirm_url(self):
         self.make()

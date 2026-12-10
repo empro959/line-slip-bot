@@ -121,7 +121,8 @@ class WriteTools:
         except ValueError as e:
             status, result = "failed", f"ทำไม่ได้: {e}"
         except Exception as e:  # noqa: BLE001 — เก็บเหตุผลไว้ให้ Claude/เจ้าของเห็น
-            status, result = "failed", f"ระบบขัดข้อง: {str(e)[:200]}"
+            status, result = "failed", (f"ระบบขัดข้อง ยังไม่ได้แก้อะไร: {str(e)[:200]} "
+                                        "— แก้ต้นเหตุแล้วให้ Claude เสนอใหม่ (ใบนี้ใช้ไปแล้ว)")
         with self.db() as conn:
             conn.execute("UPDATE mcp_change SET status=?, result=? WHERE id=?", (status, result[:500], cid))
             conn.commit()
@@ -303,8 +304,13 @@ class WriteTools:
                     + (f"<p>{html.escape(c.get('result') or '')}</p>" if c.get("result") else ""))
         return (f"<h1>Claude เสนอแก้ข้อมูลร้าน</h1><ul>{lines}</ul>"
                 + (f"<p class='err'>{html.escape(err)}</p>" if err else "")
-                + "<form method='post'><label>รหัสเจ้าของร้าน<br>"
+                + "<form method='post' onsubmit=\"var b=this.querySelectorAll('button');"
+                  "for(var i=0;i<b.length;i++)b[i].disabled=true;"
+                  "this.querySelector('.wait').style.display='block'\">"
+                  "<label>รหัสเจ้าของร้าน<br>"
                   "<input type='password' name='password' autocomplete='current-password' required></label>"
                   "<div class='row'><button class='ok' type='submit' name='decision' value='approve'>ยืนยัน ทำเลย</button>"
-                  "<button type='submit' name='decision' value='reject' formnovalidate>ไม่ยืนยัน</button></div></form>"
+                  "<button type='submit' name='decision' value='reject' formnovalidate>ไม่ยืนยัน</button></div>"
+                  "<p class='wait' style='display:none'>⏳ กำลังทำ… รอสักครู่ (ไม่เกินประมาณ 15 วินาที) อย่าปิดหน้านี้</p>"
+                  "</form>"
                   "<p class='muted'>กดยืนยันแล้วระบบทำตามรายการด้านบนทันที · ใบนี้ใช้ได้ครั้งเดียว</p>")
