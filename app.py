@@ -6444,7 +6444,40 @@ def _reservation_reminder_loop():
             print(f"[resv] reminder loop error: {e}", flush=True)
 
 
+def _pos_payables_push_loop():
+    """ส่งยอดเจ้าหนี้ค้างจ่ายรวม (ทุกกลุ่ม PAYABLE_GROUPS) ขึ้นฐาน POS ทุก 10 นาที ให้หน้าสรุปยอด Easy POS แสดง
+    ใช้ role mcp_writer เดิม (POS_WRITE_DATABASE_URL) เรียกได้แค่ฟังก์ชัน public.bot_payables_put
+    (saiyangsoi4-pos: /mnt/.../payables-snapshot.sql) · ไม่ตั้ง env = ไม่ทำอะไร · ล้ม = log แล้วรอบหน้าลองใหม่"""
+    url = os.environ.get("POS_WRITE_DATABASE_URL", "").strip()
+    if not url or not PAYABLE_GROUPS:
+        return
+    import psycopg2 as _pg
+    last = None
+    while True:
+        try:
+            total = round(sum(_payable_outstanding(g) for g in PAYABLE_GROUPS), 2)
+            with _db() as conn:
+                bills = conn.execute(
+                    "SELECT COUNT(*) c FROM payable_bills WHERE amount - COALESCE(paid,0) > 0.005 AND group_id IN (%s)"
+                    % ",".join("?" * len(PAYABLE_GROUPS)), list(PAYABLE_GROUPS)).fetchone()["c"]
+            if (total, bills) != last:
+                c = _pg.connect(url, connect_timeout=10, options="-c statement_timeout=15000")
+                try:
+                    with c.cursor() as cur:
+                        cur.execute("SELECT public.bot_payables_put(%s, %s, now())", (max(total, 0), int(bills)))
+                        r = cur.fetchone()[0]
+                    c.commit()
+                finally:
+                    c.close()
+                last = (total, bills)
+                print(f"[pos-payables] ส่งยอดค้างจ่าย {total:,.2f} ({bills} บิล) → {r}", flush=True)
+        except Exception as e:
+            print(f"[pos-payables] ส่งไม่สำเร็จ: {str(e)[:150]}", flush=True)
+        time.sleep(600)
+
+
 threading.Thread(target=_reservation_reminder_loop, daemon=True).start()
+threading.Thread(target=_pos_payables_push_loop, daemon=True).start()   # ยอดเจ้าหนี้ → หน้าสรุป Easy POS ใน POS ร้าน
 threading.Thread(target=_dining_scheduler_loop, daemon=True).start()   # คิวจับคู่บิล-สลิป (1 thread แทน Timer ต่อใบ)
 threading.Thread(target=_recon_scheduler_loop, daemon=True).start()    # เดินตรวจคิวเทียบยอด POS↔จดมือ (แยกเธรด กัน POS ช้าบล็อกงานสลิป/บิล)
 
