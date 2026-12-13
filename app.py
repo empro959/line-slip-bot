@@ -8530,6 +8530,19 @@ def _mcp_resv_cancel(p):
     return f"ยกเลิกจอง #{rid} แล้ว" + (" · แจ้งกลุ่มแล้ว" if told else "")
 
 
+def _mcp_qa_resv_add(f):
+    """ชุดทดสอบของห้อง QA (เจ้าของ 14/12/2026 ข้อ 1) — บันทึกด้วย save_reservation เดิม แต่ **ไม่ส่งอะไรเข้ากลุ่ม**
+    notify_group_id ว่าง + สถานะ CONFIRMED ⇒ ตัวย้ำเตือน (เลือกแค่ PENDING) ไม่หยิบไปส่ง"""
+    info = {"customer": f["customer"], "people": f["people"], "resv_date": f["resv_date"],
+            "time_hhmm": f["time_hhmm"], "table": f.get("table") or None, "note": f.get("note") or None,
+            "datetime": _mcp_resv_dt(f["resv_date"], f["time_hhmm"])}
+    rid = save_reservation("mcp-qa", _MCP_BY, info, "(ชุดทดสอบ QA ผ่าน Claude)", None)
+    with _db() as conn:
+        conn.execute("UPDATE reservations SET status='CONFIRMED', confirmed_by=? WHERE id=?", ("ชุดทดสอบ QA", rid))
+        conn.commit()
+    return rid
+
+
 def _mcp_payable_bill(p):
     g = _mcp_payable_group(p["account"])
     if _payable_bill_exists(g, p["date"], p["amount"]):
@@ -8557,7 +8570,8 @@ MCP = mcp_server.register(
     payable_groups=_mcp_payable_groups,
     payable_outstanding=_payable_outstanding,
     appliers={"resv_add": _mcp_resv_add, "resv_update": _mcp_resv_update, "resv_cancel": _mcp_resv_cancel,
-              "payable_bill": _mcp_payable_bill, "payable_payment": _mcp_payable_payment})
+              "payable_bill": _mcp_payable_bill, "payable_payment": _mcp_payable_payment,
+              "qa_resv_add": _mcp_qa_resv_add})
 
 
 if __name__ == "__main__":
