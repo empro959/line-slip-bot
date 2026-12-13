@@ -46,7 +46,9 @@ INSTRUCTIONS = ("ร้านไส้ย่างซอย๔ · ยอดเ�
                 "เรียก system_status ก่อนรายงานตัวเลข · pos_* = ใบเสร็จจริงจาก POS (สดที่สุด) · "
                 "sales_* = dashboard การเงิน (ค่าใช้จ่าย/กำไร นำเข้าตี 1) · สลิป/เจ้าหนี้/จองโต๊ะมาจากบอท LINE ไส้ย่างซอย 4 · ไม่มีข้อมูล = บอกว่าไม่มี ห้ามเดาเป็น 0 · "
                 "แก้ข้อมูล = เครื่องมือ propose_* ได้ confirm_url ให้เจ้าของเปิดแล้วกดยืนยันเอง "
-                "ห้ามบอกว่าแก้แล้วจนกว่า get_change_status จะตอบ applied")
+                "ห้ามบอกว่าแก้แล้วจนกว่า get_change_status จะตอบ applied · "
+                "ยกเว้น: การจองชุดทดสอบของห้อง QA (ชื่อขึ้นต้น [ชุดทดสอบ QA) บันทึก/ลบได้ทันทีด้วย "
+                "write_qa_test_reservation / delete_qa_test_reservation")
 
 
 def new_secret() -> str:
@@ -415,7 +417,8 @@ class McpServer:
     def tool_list(self):
         return [{"name": n, "description": d,
                  "inputSchema": {"type": "object", "properties": p, "additionalProperties": False},
-                 "annotations": {"readOnlyHint": not n.startswith("propose_"), "destructiveHint": False,
+                 "annotations": {"readOnlyHint": not n.startswith(("propose_", "write_", "delete_")),
+                                 "destructiveHint": n.startswith("delete_"),
                                  "openWorldHint": False}}
                 for n, _f, d, p in self._all_tools()]
 

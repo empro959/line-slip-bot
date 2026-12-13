@@ -250,6 +250,52 @@ class McpWriteTest(unittest.TestCase):
         self.assertIn("/mcp/confirm/", body["confirm_url"])
         self.assertEqual(self.count("reservations"), 0)
 
+    # ── 5) ชุดทดสอบของห้อง QA (เจ้าของ 14/12/2026 ข้อ 1): บันทึกแล้วลบเองได้ เฉพาะชื่อ [ชุดทดสอบ QA ──
+    def make_qa(self):
+        self.make()
+        self.srv.writes.appliers["qa_resv_add"] = app._mcp_qa_resv_add
+        return self.srv
+
+    def test_qa_save_read_delete_cycle_sends_nothing(self):
+        self.make_qa()
+        name = "[ชุดทดสอบ QA 14-12] ทดสอบบันทึก"
+        r = self.tool("write_qa_test_reservation", {"customer": name, "people": 2, "date": self.day(45), "time": "03:00"})
+        self.assertTrue(r["saved"])
+        self.assertEqual(self.pushed, [], "ชุดทดสอบต้องไม่ส่งการ์ด/ข้อความเข้ากลุ่ม")
+        row = self.srv.writes._resv(r["id"])
+        self.assertEqual(row["status"], "CONFIRMED", "ไม่ให้ตัวย้ำเตือน (PENDING) หยิบไปส่ง")
+        self.assertFalse(row["notify_group_id"])
+        listed = self.tool("list_qa_test_reservations", {})["reservations"]
+        self.assertEqual([x["id"] for x in listed], [r["id"]])
+        self.assertEqual(self.count("mcp_change"), 0, "ไม่ผ่านใบเสนอ")
+        d = self.tool("delete_qa_test_reservation", {"id": r["id"]})
+        self.assertTrue(d["deleted"])
+        self.assertEqual(self.count("reservations"), 0)
+        self.assertEqual(self.tool("list_qa_test_reservations", {})["count"], 0)
+
+    def test_qa_tools_refuse_real_data(self):
+        self.make_qa()
+        with self.assertRaisesRegex(ValueError, "ข้อมูลจริง"):
+            self.tool("write_qa_test_reservation", {"customer": "คุณไอ", "people": 2, "date": self.day(45), "time": "19:00"})
+        with self.assertRaisesRegex(ValueError, "ข้อมูลจริง"):
+            self.tool("write_qa_test_reservation", {"customer": "คุณไอ [ชุดทดสอบ QA]", "people": 2, "date": self.day(45), "time": "19:00"})
+        with self.assertRaisesRegex(ValueError, "30 วัน"):
+            self.tool("write_qa_test_reservation", {"customer": "[ชุดทดสอบ QA] ใกล้เกิน", "people": 2, "date": self.day(3), "time": "19:00"})
+        rid = app.save_reservation("G1", "พนักงาน", {"customer": "คุณบี", "people": "4 ท่าน", "resv_date": self.day(2),
+                                                     "time_hhmm": "19:00", "datetime": "19:00"}, "จอง", "Gstaff")
+        with self.assertRaisesRegex(ValueError, "ข้อมูลจริง"):
+            self.tool("delete_qa_test_reservation", {"id": rid})
+        self.assertEqual(self.count("reservations"), 1, "ของจริงต้องยังอยู่")
+
+    def test_qa_tools_listed_only_when_applier_wired(self):
+        self.make()
+        self.assertNotIn("delete_qa_test_reservation", [t["name"] for t in self.srv.tool_list()])
+        self.make_qa()
+        tools = {t["name"]: t for t in self.srv.tool_list()}
+        self.assertTrue(tools["delete_qa_test_reservation"]["annotations"]["destructiveHint"])
+        self.assertFalse(tools["write_qa_test_reservation"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools["list_qa_test_reservations"]["annotations"]["readOnlyHint"])
+
 
 if __name__ == "__main__":
     unittest.main()

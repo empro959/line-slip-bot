@@ -17,6 +17,17 @@ import secrets
 from datetime import datetime, timedelta
 
 CHANGE_TTL = 24 * 60 * 60
+# ชุดทดสอบของห้อง QA (เจ้าของ 14/12/2026 ข้อ 1: "ต้องทดสอบการบันทึกด้วย พอบันทึกเสร็จผ่านให้ลบด้วย")
+# 🔴 ข้อยกเว้นเดียวที่ Claude บันทึก/ลบเองได้ทันที: การจองที่ชื่อลูกค้าขึ้นต้น [ชุดทดสอบ QA
+#    · ไม่ส่งการ์ด/ข้อความเข้ากลุ่มใดเลย · สถานะ CONFIRMED (ไม่โดนย้ำเตือน) · วันจองห่างวันนี้ ≥ 30 วัน (ไม่โผล่ในสรุปจองของพนักงาน)
+#    · ลบได้เฉพาะแถวที่ชื่อยังขึ้นต้นป้าย (ตรวจในคำสั่ง DELETE เดียวกัน) · ของจริงยังต้อง propose_* เหมือนเดิม
+QA_PREFIX = "[ชุดทดสอบ QA"
+QA_MIN_DAYS_AHEAD = 30
+NOT_QA_TEXT = f"ไม่ใช่ชุดทดสอบของห้อง QA (ชื่อลูกค้าต้องขึ้นต้น {QA_PREFIX}) — ข้อมูลจริงบันทึก/ลบเองไม่ได้ ใช้ propose_*"
+
+
+def is_qa_name(v):
+    return isinstance(v, str) and v.lstrip().startswith(QA_PREFIX)
 _HHMM = re.compile(r"^([01]?\d|2[0-3])[:.]([0-5]\d)$")
 
 
@@ -208,6 +219,41 @@ class WriteTools:
                               f"{r.get('customer') or '-'} · {r.get('people') or '-'} · {r.get('resv_datetime') or r.get('resv_date') or '-'}"
                               f" · โต๊ะ {r.get('table_no') or '-'}"] + ([f"เหตุผล: {reason}"] if reason else []))
 
+    # ── ชุดทดสอบของห้อง QA: บันทึก/ลบทันที ไม่ผ่านหน้ายืนยัน ──
+    def t_qa_resv_add(self, a):
+        f = self._resv_fields(a, required=True)
+        if not is_qa_name(f["customer"]):
+            raise ValueError(NOT_QA_TEXT)
+        if (datetime.strptime(f["resv_date"], "%Y-%m-%d").date() - self._today()).days < QA_MIN_DAYS_AHEAD:
+            raise ValueError(f"วันจองของชุดทดสอบต้องห่างจากวันนี้อย่างน้อย {QA_MIN_DAYS_AHEAD} วัน "
+                             "(ไม่ให้ไปโผล่ในสรุปจองของพนักงาน)")
+        if "qa_resv_add" not in self.appliers:
+            raise RuntimeError("บอทยังไม่ได้เปิดการบันทึกชุดทดสอบ")
+        rid = int(self.appliers["qa_resv_add"](f))
+        return {"saved": True, "id": rid, "customer": f["customer"], "resv_date": f["resv_date"],
+                "note": "ชุดทดสอบ: ไม่ส่งการ์ดเข้ากลุ่ม · ลบด้วย delete_qa_test_reservation"}
+
+    def t_qa_list(self, a):
+        with self.db() as conn:
+            rows = conn.execute(
+                "SELECT id, resv_date, resv_datetime, customer, people, status FROM reservations "
+                "WHERE substr(customer, 1, ?) = ? ORDER BY id", (len(QA_PREFIX), QA_PREFIX)).fetchall()
+        return {"count": len(rows), "reservations": [dict(r) for r in rows]}
+
+    def t_qa_resv_delete(self, a):
+        r = self._resv(a.get("id"))
+        if not is_qa_name(r.get("customer")):
+            raise ValueError(NOT_QA_TEXT)
+        with self.db() as conn:
+            # 🔴 เงื่อนไขชื่ออยู่ในคำสั่ง DELETE เดียวกัน — ชื่อถูกแก้ระหว่างทางก็ไม่ลบของจริง
+            n = conn.execute("DELETE FROM reservations WHERE id=? AND substr(customer, 1, ?) = ?",
+                             (r["id"], len(QA_PREFIX), QA_PREFIX)).rowcount
+            conn.commit()
+        if n != 1:
+            raise ValueError(f"ลบการจอง #{r['id']} ไม่ได้ (ได้ {n} แถว) — ยังไม่มีอะไรถูกลบ")
+        print(f"[mcp] ลบชุดทดสอบ QA การจอง #{r['id']} (เจ้าของ 14/12/2026 ข้อ 1)", flush=True)
+        return {"deleted": True, "id": r["id"], "customer": r.get("customer")}
+
     def _account(self, a):
         groups = self.payable_groups() or []
         m = re.search(r"\d+", str(a.get("account") or ""))
@@ -281,13 +327,22 @@ class WriteTools:
                              "description": "วันที่บิลที่จ่าย (ถ้ารู้)"}}),
         ("propose_pos_menu", "t_pos_menu", "เสนอแก้ราคาเมนู POS และ/หรือ ตั้ง/ยกเลิกของหมด (item_id จาก pos_menu) — เจ้าของกดยืนยันก่อนมีผล",
          {"item_id": {"type": "string"}, "price": {"type": "number"}, "sold_out": {"type": "boolean"}}),
+        ("write_qa_test_reservation", "t_qa_resv_add",
+         "ชุดทดสอบของห้อง QA: บันทึกการจองทดสอบทันที — customer ต้องขึ้นต้น [ชุดทดสอบ QA · date ห่างวันนี้ ≥ 30 วัน · "
+         "ไม่ส่งการ์ดเข้ากลุ่ม · ของจริงใช้ propose_reservation", _RESV_PROPS),
+        ("list_qa_test_reservations", "t_qa_list", "รายการการจองทดสอบของห้อง QA ที่ยังค้าง (ชื่อขึ้นต้น [ชุดทดสอบ QA)", {}),
+        ("delete_qa_test_reservation", "t_qa_resv_delete",
+         "ชุดทดสอบของห้อง QA: ลบการจองทดสอบทันที — เฉพาะชื่อขึ้นต้น [ชุดทดสอบ QA · ของจริงลบไม่ได้",
+         {"id": {"type": "integer"}}),
         ("get_change_status", "t_status", "สถานะใบเสนอ: pending / applied / rejected / failed / expired",
          {"change_id": {"type": "string"}}),
     ]
 
     _APPLIER_OF = {"propose_reservation": "resv_add", "propose_reservation_update": "resv_update",
                    "propose_reservation_cancel": "resv_cancel", "propose_payable_bill": "payable_bill",
-                   "propose_payable_payment": "payable_payment", "propose_pos_menu": "pos_menu"}
+                   "propose_payable_payment": "payable_payment", "propose_pos_menu": "pos_menu",
+                   "write_qa_test_reservation": "qa_resv_add", "list_qa_test_reservations": "qa_resv_add",
+                   "delete_qa_test_reservation": "qa_resv_add"}
 
     def has(self, tool_name):
         """โชว์เฉพาะเครื่องมือที่บอทมีตัวทำจริง (เช่น ไม่ตั้ง POS_WRITE_DATABASE_URL = ไม่มี propose_pos_menu)"""
