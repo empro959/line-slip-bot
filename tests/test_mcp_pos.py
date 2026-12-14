@@ -91,5 +91,40 @@ class PosToolsTest(unittest.TestCase):
         self.assertTrue(set(asked) <= set(mcp_pos.DOC_KEYS))
 
 
+class EasyPosBillsTest(unittest.TestCase):
+    """บิลจาก Easy POS (เครื่องคิดเงินหลักของร้าน) ต้องโผล่ใน pos_sales/pos_receipts แยกจากบิล POS ร้าน"""
+    EP = [{"sale_num": "131226001", "biz_date": "2026-12-13", "sale_time": "2026-12-13 18:05", "total": 1000.0,
+           "table_name": "A1", "payments": [{"method": "เงินสด", "amount": 400}, {"method": "เงินโอน", "amount": 600}]},
+          {"sale_num": "131226002", "biz_date": "2026-12-13", "sale_time": "2026-12-13 19:10", "total": 245.0,
+           "table_name": "B2", "payments": [{"method": "เงินโอน", "amount": 245},
+                                             {"method": "เงินสด", "amount": 99, "active": False}]}]
+
+    def t(self, ep):
+        return mcp_pos.PosTools(tz=TZ, now=time.time, loader=lambda keys: {k: DOC.get(k) for k in keys}, easypos=ep)
+
+    def test_sales_adds_easypos_without_touching_pos_numbers(self):
+        plain = tools().sales({"date_from": "2026-12-13", "date_to": "2026-12-13"})
+        out = self.t(lambda a, b: self.EP).sales({"date_from": "2026-12-13", "date_to": "2026-12-13"})
+        e = out["days"]["2026-12-13"]["easypos"]
+        self.assertEqual((e["bills"], e["net"]), (2, 1245.0))
+        self.assertEqual(e["by_method"], {"เงินสด": 400.0, "เงินโอน": 845.0})
+        self.assertEqual(out["total"]["easypos"]["bills"], 2)
+        for k in ("bills", "voided", "net"):
+            self.assertEqual(out["total"][k], plain["total"][k])
+
+    def test_receipts_lists_easypos(self):
+        out = self.t(lambda a, b: self.EP).receipts({"date": "2026-12-13"})
+        self.assertEqual(out["easypos_count"], 2)
+        self.assertEqual(out["easypos_receipts"][1]["receipt_no"], "131226002")
+        self.assertEqual(len(out["easypos_receipts"][1]["methods"]), 1)
+
+    def test_easypos_failure_does_not_break_pos(self):
+        def boom(a, b):
+            raise RuntimeError("permission denied")
+        out = self.t(boom).sales({"date_from": "2026-12-13", "date_to": "2026-12-13"})
+        self.assertIn("easypos_error", out)
+        self.assertNotIn("easypos", out["total"])
+
+
 if __name__ == "__main__":
     unittest.main()

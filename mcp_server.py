@@ -674,13 +674,14 @@ def create_blueprint(srv: McpServer) -> Blueprint:
 
 def register(app, **deps):
     """เรียกจาก app.py — env อ่านที่นี่ที่เดียว"""
-    from mcp_pos import PosTools, pg_source
+    from mcp_pos import PosTools, pg_source, pg_easypos
     pos_url = os.environ.get("POS_DATABASE_URL", "").strip()
-    loader = archive = None
+    loader = archive = easypos = None
     if pos_url:
         import psycopg2
         loader, archive = pg_source(pos_url, psycopg2)
-    deps.setdefault("pos", PosTools(tz=deps["tz"], now=time.time, loader=loader, archive=archive))
+        easypos = pg_easypos(pos_url, psycopg2)
+    deps.setdefault("pos", PosTools(tz=deps["tz"], now=time.time, loader=loader, archive=archive, easypos=easypos))
     pos_w = os.environ.get("POS_WRITE_DATABASE_URL", "").strip()
     if pos_w:
         import psycopg2

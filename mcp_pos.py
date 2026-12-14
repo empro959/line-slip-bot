@@ -93,9 +93,33 @@ class PosRules:
 class PosTools:
     """ห่อ I/O: loader(keys) → dict ของคีย์ใน pos_doc · archive(d_from, d_to) → ใบเสร็จที่ย้ายเข้าคลังเก่า"""
 
-    def __init__(self, *, tz, now, loader=None, archive=None):
+    def __init__(self, *, tz, now, loader=None, archive=None, easypos=None):
         self.tz, self.now = tz, now
         self.loader, self.archive = loader, archive
+        self.easypos = easypos   # easypos(d_from, d_to) → บิลขายจาก Easy POS (เครื่องคิดเงินหลักของร้าน) · None = ไม่แสดง
+
+    def _ep(self, d_from, d_to):
+        """บิลขายจาก Easy POS (ตาราง easypos_sale ที่ตัวดึงบน POS-SV ส่งเข้ามา) · พังแล้วไม่ล้มเครื่องมือ POS"""
+        if not self.easypos:
+            return None, None
+        try:
+            return list(self.easypos(d_from, d_to)), None
+        except Exception as e:  # noqa: BLE001
+            return None, f"อ่านบิล Easy POS ไม่ได้: {e}"
+
+    @staticmethod
+    def _ep_sum(rows):
+        out = {}
+        for r in rows:
+            d = out.setdefault(str(r.get("biz_date")), {"bills": 0, "net": 0, "by_method": {}})
+            d["bills"] += 1
+            d["net"] = _r2(d["net"] + float(r.get("total") or 0))
+            for pm in r.get("payments") or []:
+                if pm.get("active") is False:
+                    continue
+                m = str(pm.get("method") or "ไม่ระบุ").strip()
+                d["by_method"][m] = _r2(d["by_method"].get(m, 0) + float(pm.get("amount") or 0))
+        return out
 
     @property
     def on(self):
@@ -151,9 +175,26 @@ class PosTools:
             tot["net"] += d["net"]
             for m, v in d["by_method"].items():
                 tot["by_method"][m] = tot["by_method"].get(m, 0) + v
-        return {"date_from": d_from, "date_to": d_to, "days": days, "total": tot, "methods": METHOD_TH,
-                "note": "วัน = วันธุรกิจของ POS (ตัดรอบตามเวลาปิดกะ) · net = ยอดสุทธิหลังใบปรับปรุง (รวมค่าบริการ/VAT) "
-                        "· ไม่นับบิลยกเลิกและโหมดฝึก · วันที่ไม่มีบิล = ไม่มีในรายการ"}
+        out = {"date_from": d_from, "date_to": d_to, "days": days, "total": tot, "methods": METHOD_TH,
+               "note": "วัน = วันธุรกิจของ POS (ตัดรอบตามเวลาปิดกะ) · net = ยอดสุทธิหลังใบปรับปรุง (รวมค่าบริการ/VAT) "
+                       "· ไม่นับบิลยกเลิกและโหมดฝึก · วันที่ไม่มีบิล = ไม่มีในรายการ"}
+        ep, err = self._ep(d_from, d_to)
+        if err:
+            out["easypos_error"] = err
+        elif ep is not None:
+            eps = self._ep_sum(ep)
+            et = {"bills": 0, "net": 0, "by_method": {}}
+            for day, e in eps.items():
+                days.setdefault(day, {"bills": 0, "voided": 0, "net": 0, "by_method": {}})["easypos"] = e
+                et["bills"] += e["bills"]
+                et["net"] = _r2(et["net"] + e["net"])
+                for m, v in e["by_method"].items():
+                    et["by_method"][m] = _r2(et["by_method"].get(m, 0) + v)
+            tot["easypos"] = et
+            out["days"] = dict(sorted(days.items()))
+            out["note"] += (" · ร้านคิดเงินด้วย Easy POS เป็นหลัก: ยอดขายจริงของร้านดูที่ easypos (บิลขายที่ไม่ยกเลิก "
+                            "จากเครื่อง POS-SV ตัดวันตี 3) ส่วน bills/net ด้านนอกคือบิลที่ออกจาก POS ร้านเอง")
+        return out
 
     def receipts(self, a):
         self._need()
@@ -170,7 +211,20 @@ class PosTools:
                                           "reason": x.get("reason"), "approver": x.get("approver")} for x in r.adj_of(p)],
                          "lines": [{"name": ln.get("name"), "qty": ln.get("qty"), "price": ln.get("price")}
                                    for ln in p.get("lines") or []] if a.get("with_lines") else None})
-        return {"date": day, "count": len(rows), "receipts": rows}
+        out = {"date": day, "count": len(rows), "receipts": rows}
+        ep, err = self._ep(day, day)
+        if err:
+            out["easypos_error"] = err
+        elif ep is not None:
+            out["easypos_count"] = len(ep)
+            out["easypos_receipts"] = [
+                {"receipt_no": r.get("sale_num"), "time": (str(r.get("sale_time")) if r.get("sale_time") else None),
+                 "table": r.get("table_name"), "net": _r2(float(r.get("total") or 0)),
+                 "methods": [{"method": pm.get("method"), "amount": pm.get("amount")}
+                             for pm in r.get("payments") or [] if pm.get("active") is not False]}
+                for r in sorted(ep, key=lambda r: str(r.get("sale_time") or ""))]
+            out["note"] = "receipts = บิลจาก POS ร้าน · easypos_receipts = บิลจาก Easy POS (เครื่องคิดเงินหลักของร้าน)"
+        return out
 
     def top_items(self, a):
         self._need()
@@ -250,6 +304,25 @@ def pg_source(url, psycopg2):
             c.close()
 
     return loader, archive
+
+
+def pg_easypos(url, psycopg2):
+    """บิลขายจาก Easy POS ในฐาน POS (ตาราง easypos_sale · ต้องให้สิทธิ์ mcp_reader อ่าน — saiyangsoi4-pos/supabase/mcp-reader-easypos.sql)"""
+    def fetch(d_from, d_to):
+        c = psycopg2.connect(url, connect_timeout=10, options="-c statement_timeout=15000 "
+                                                             "-c default_transaction_read_only=on")
+        try:
+            with c.cursor() as cur:
+                cur.execute("SELECT sale_num, biz_date::text, to_char(sale_date AT TIME ZONE 'Asia/Bangkok', "
+                            "'YYYY-MM-DD HH24:MI'), total, table_name, payments FROM easypos_sale "
+                            "WHERE kind = 'sale' AND active AND NOT gone AND biz_date BETWEEN %s AND %s",
+                            (d_from, d_to))
+                return [{"sale_num": r[0], "biz_date": r[1], "sale_time": r[2], "total": float(r[3]),
+                         "table_name": r[4], "payments": r[5] if isinstance(r[5], list) else json.loads(r[5] or "[]")}
+                        for r in cur.fetchall()]
+        finally:
+            c.close()
+    return fetch
 
 
 def pg_menu_writer(url, psycopg2):
