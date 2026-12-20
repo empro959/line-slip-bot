@@ -782,7 +782,7 @@ def extract_slip_info(image_bytes: bytes, retry: bool = False, dining: bool = Fa
         "(โอนผ่านธนาคาร/แอปธนาคาร หรือจ่ายผ่านเป๋าตัง/G-Wallet/รัฐช่วยจ่าย เช่น ไทยช่วยไทย คนละครึ่ง เราชนะ) "
         "แล้วตอบ JSON เท่านั้น ไม่มีข้อความอื่น:\n\n"
         '{"is_slip":true,"sender":null,"amount":0.00,"datetime":null,"datetime_text":null,"bank":null,'
-        '"account":null,"receiver":null,"receiver_account":null,"ref_number":null,"cropped":false,"fraud_score":0,"fraud_reasons":[],"is_card_settlement":false'
+        '"account":null,"receiver":null,"receiver_account":null,"ref_number":null,"txn_no":null,"cropped":false,"fraud_score":0,"fraud_reasons":[],"is_card_settlement":false'
         + _bill_json + '}\n\n'
         "is_slip: true ถ้าเป็นหลักฐานการชำระเงิน/โอนเงิน/เติมเงินสำเร็จ "
         "(สลิปโอนทุกธนาคาร, เติมเงินพร้อมเพย์/วอลเล็ต, เป๋าตัง/รัฐช่วยจ่าย). "
@@ -836,6 +836,11 @@ def extract_slip_info(image_bytes: bytes, retry: bool = False, dining: bool = Fa
         # → ลูกค้าคนละคนที่โอนเข้าพร้อมเพย์เดียวกัน กลายเป็น 'เลขอ้างอิงซ้ำ ยอดต่าง = สลิปตัดต่อ'
         "  ⚠️ 'ห้าม' ใช้เลขบัญชี/เลขพร้อมเพย์ (โดยเฉพาะที่ถูกปิดบังด้วย x หรือ * เช่น XXX-X-XX474-0, XXXXXXXXXXXXX5949) "
         "เป็น ref_number เด็ดขาด — เลขพวกนี้เป็นของ 'บัญชี' ไม่ใช่ของ 'รายการ' ซ้ำกันทุกใบที่โอนเข้าบัญชีเดียวกัน; หาไม่เจอให้ null\n"
+        # เคสจริง 20/12/26: สลิป MAKE by KBank 708 บาท ตอบ ref=EMPKB000001944107005 (รหัสร้าน) → เตือนซ้ำผิดกับใบ 419 ของลูกค้าอีกคน
+        "txn_no: 'เลขที่รายการ' ของรายการนี้ ลอกตรงตัว (ตัวพิมพ์เล็ก/ใหญ่ตามที่เห็น) ถ้าไม่มีให้ null — "
+        "เช่น สลิป 'MAKE by KBank' (ชำระเงินสำเร็จ/Scan to Pay) ด้านล่างมี 3 บรรทัด: "
+        "'เลขที่รายการ: 0463545o9evghta4DAe1' (= txn_no และใช้เป็น ref_number ด้วย) · 'รหัสร้านค้า: KB000001944107' (ห้าม) · "
+        "'รหัสธุรกรรม: EMPKB000001944107005' (ห้าม)\n"
         "bank: ธนาคาร 'ปลายทาง/ผู้รับเงิน' (ฝั่ง 'ไปยัง') เท่านั้น — ⚠️ ห้ามใส่ธนาคารของผู้โอน/ต้นทาง\n"
         # เคสจริง 19/08/26: ใบกสิกรถูกอ่านเป็น 'ธนชาต' · ใบ ttb→e-Wallet ถูกอ่านเป็น 'KBank'
         # ทั้งคู่เกิดจากเดาเอาเมื่อดูไม่ชัด/รูปหมุน — ข้อมูลผิดแย่กว่าไม่มีข้อมูล เพราะทำให้คนไล่ตามผิดทาง
@@ -3343,6 +3348,21 @@ def _amb_dates(rows) -> list:
 
 
 _MASKED_REF = re.compile(r"[x*]{3,}", re.I)
+# รหัสร้านค้า KBank (KB + 12 หลัก) — ฝังอยู่ใน 'รหัสธุรกรรม' สลิป Scan to Pay ทุกธนาคาร
+# เช่น EMPKB000001944107005 (MAKE/K+) · KPS004KB000001944107 (SCB) = ซ้ำทุกใบที่จ่ายเข้าร้าน ไม่ใช่เลขรายการ
+_MERCHANT_REF = re.compile(r"KB\d{12}", re.I)
+
+
+def _is_merchant_ref(ref: str, info: dict = None) -> bool:
+    r = _norm_match_text(ref or "").upper()
+    if not r:
+        return False
+    if _MERCHANT_REF.search(r):
+        return True
+    acct = _norm_match_text((info or {}).get("receiver_account") or "").upper()
+    # รหัสร้านค้า (ตัวอักษร+ตัวเลข ไม่ปิดบัง) ฝังอยู่ในเลขอ้างอิง = เลขของร้าน
+    return bool(acct and len(acct) >= 10 and not _MASKED_REF.search(acct)
+                and re.search(r"[A-Z]", acct) and acct in r)
 
 
 def _clean_ref_number(info: dict):
@@ -3365,6 +3385,18 @@ def _clean_ref_number(info: dict):
     if acct and len(acct) >= 4 and _norm_match_text(ref) == acct:
         print(f"[slip] เลขอ้างอิงตรงกับเลขบัญชีปลายทาง → หยิบผิดช่อง ทิ้ง", flush=True)
         info["ref_number"] = None
+        return
+    # เคสจริง 20/12/26: สลิป MAKE 708 บาท (ตรงบิล B15) ได้ ref=รหัสธุรกรรมร้าน EMPKB…005
+    #   → ชนใบ 419 บาทของลูกค้าอีกคน → เตือน 'เลขอ้างอิงซ้ำ ยอดไม่ตรง' ผิด
+    # รหัสร้านใช้กันสลิปซ้ำไม่ได้ → ใช้ 'เลขที่รายการ' (txn_no) แทน ถ้าไม่มีก็ทิ้ง (ยังมีด่านยอด+เวลา)
+    if _is_merchant_ref(ref, info):
+        txn = "".join(str(info.get("txn_no") or "").split())
+        if txn and not _MASKED_REF.search(txn) and not _is_merchant_ref(txn, info) and len(txn) >= 8:
+            print(f"[slip] ref '{ref}' = รหัสร้านค้า → ใช้เลขที่รายการ '{txn}' แทน", flush=True)
+            info["ref_number"] = txn.upper()
+        else:
+            print(f"[slip] ref '{ref}' = รหัสร้านค้า (ซ้ำทุกใบ) ไม่มีเลขที่รายการ → ทิ้ง", flush=True)
+            info["ref_number"] = None
 
 
 def _payment_ref_exists(group_id: str, ref_number: str) -> bool:
@@ -7113,7 +7145,25 @@ def _process_slip_image(event, image_bytes=None, download_err=None, attempt=1):
         # normalize เลขอ้างอิง (ตัวพิมพ์ใหญ่ + ตัดช่องว่าง) กันอ่านเพี้ยนเล็กน้อยแล้วเทียบไม่ตรง
         if info.get("ref_number"):
             info["ref_number"] = "".join(str(info["ref_number"]).upper().split())
-        _clean_ref_number(info)      # เลขบัญชี/พร้อมเพย์ที่ถูกปิดบัง ไม่ใช่เลขอ้างอิง — ต้องทิ้งก่อนเทียบซ้ำ
+        _clean_ref_number(info)      # เลขบัญชี/พร้อมเพย์ที่ถูกปิดบัง/รหัสร้านค้า ไม่ใช่เลขอ้างอิง — ต้องทิ้งก่อนเทียบซ้ำ
+
+        # อ่านชื่อผู้โอนไม่ออก (มักเพราะถ่ายจอเอียง/มัว) → ให้โมเดลแรงอ่านซ้ำรอบเดียว เติมเฉพาะช่องที่ขาด
+        # เคสจริง 20/12/26: สลิป MAKE 708 บาท ชื่อ 'ศุภกานต์ ศ' เห็นในรูปแต่ flash ตอบ null
+        if image_bytes and not (info.get("sender") or "").strip() and float(info.get("amount") or 0) > 0:
+            try:
+                _r = extract_slip_info(image_bytes, retry=True, dining=_dining) or {}
+                if abs(float(_r.get("amount") or 0) - float(info.get("amount") or 0)) < 0.01:
+                    if (_r.get("sender") or "").strip():
+                        info["sender"] = _r["sender"].strip()
+                        print(f"[slip] เติมชื่อผู้โอนจากโมเดลแรง: {info['sender']}", flush=True)
+                    if not info.get("ref_number") and (_r.get("ref_number") or _r.get("txn_no")):
+                        _r["ref_number"] = "".join(str(_r.get("ref_number") or "").upper().split())
+                        _r.setdefault("receiver_account", info.get("receiver_account"))
+                        _clean_ref_number(_r)
+                        if _r.get("ref_number"):
+                            info["ref_number"] = _r["ref_number"]
+            except Exception as _e:
+                print(f"[slip] อ่านชื่อผู้โอนซ้ำไม่สำเร็จ: {_e} — ใช้ผลเดิม", flush=True)
 
         resolve_slip_datetime(info, image_bytes, dining=_dining)
 
