@@ -5386,7 +5386,8 @@ def maybe_send_payable_summary():
 # ทำไม: ธ.ค. 69 ยอดสลิปต่ำกว่าพร้อมเพย์ของ Easy POS ทุกวัน (18–77%) · ยอดรวมบอกไม่ได้ว่าใบไหนหาย
 # ตรรกะจับคู่อยู่ที่ slip_match.py (โค้ดล้วน มีเทส) · ตรงนี้แค่ดึงข้อมูล + ส่ง
 # ══════════════════════════════════════════════════════════════════════════════
-# กลุ่มที่ให้ส่งรายงานอัตโนมัติ — ไม่ตั้ง = ไม่ส่งเอง (คำสั่ง 'เช็คสลิป' ในกลุ่มยังใช้ได้เสมอ)
+# กลุ่มที่ให้ส่งรายงานอัตโนมัติ — ตั้งได้ 2 ทาง: พิมพ์ 'เปิดเช็คสลิปอัตโนมัติ' ในกลุ่มนั้น (ชนะ env) หรือ env นี้
+# ไม่ตั้งทั้งคู่ = ไม่ส่งเอง (คำสั่ง 'เช็คสลิป' ในกลุ่มยังใช้ได้เสมอ)
 SLIP_CHECK_GROUP = os.environ.get("SLIP_CHECK_GROUP", "").strip()
 SLIP_CHECK_HOUR = int(os.environ.get("SLIP_CHECK_HOUR", "11"))   # ส่งของ 'เมื่อคืน' กี่โมง (กรอบ 3 ชม.)
 _easypos_fetch = None
@@ -5453,7 +5454,8 @@ def maybe_send_slip_check():
     """ส่งรายงานบิลพร้อมเพย์ที่ไม่มีสลิปของ 'เมื่อคืน' วันละครั้ง ในกรอบ [SLIP_CHECK_HOUR, +3 ชม.)
     ดึงข้อมูลพัง = ส่งข้อความบอกว่าเช็คไม่ได้ (ห้ามเงียบ — เงียบหน้าตาเหมือน 'ครบทุกบิล')
     push พลาด = ไม่มาร์ค → ping รอบหน้าลองใหม่"""
-    if not SLIP_CHECK_GROUP:
+    target = _get_meta("slip_check_group") or SLIP_CHECK_GROUP
+    if not target or target == "off":
         return
     now = datetime.now(TZ)
     if not (SLIP_CHECK_HOUR <= now.hour < min(SLIP_CHECK_HOUR + 3, 24)):
@@ -5469,9 +5471,9 @@ def maybe_send_slip_check():
             text = f"⚠️ เช็คสลิปพร้อมเพย์ {biz} ไม่สำเร็จ: {str(e)[:200]}\nลองพิมพ์ 'เช็คสลิป {biz}' อีกครั้งภายหลัง"
             print(f"[slip-check] build FAILED {biz}: {e}", flush=True)
         try:
-            _push(SLIP_CHECK_GROUP, TextSendMessage(text=text))
+            _push(target, TextSendMessage(text=text))
             _set_meta("last_slip_check_date", today)
-            print(f"[slip-check] sent {biz} → {SLIP_CHECK_GROUP}", flush=True)
+            print(f"[slip-check] sent {biz} → {target}", flush=True)
         except Exception as e:
             print(f"[slip-check] push FAILED: {e} — retry รอบ ping ถัดไป", flush=True)
 
@@ -8117,6 +8119,14 @@ def handle_text(event):
         except Exception as e:
             line_bot_api.reply_message(event.reply_token, TextSendMessage(
                 text=f"❌ ส่งรายงานไม่สำเร็จ: {e}\n(ปลายทาง {dest} — เช็คว่า OA ของกลุ่มนั้นอยู่ในกลุ่ม + token ถูก)"))
+        return
+    # เลือกกลุ่มที่รับรายงานเช็คสลิปอัตโนมัติ (วันละครั้ง SLIP_CHECK_HOUR) — มีได้กลุ่มเดียว
+    if group_id not in PAYABLE_GROUPS and _low_tr in ("เปิดเช็คสลิปอัตโนมัติ", "ปิดเช็คสลิปอัตโนมัติ"):
+        on = _low_tr.startswith("เปิด")
+        _set_meta("slip_check_group", group_id if on else "off")
+        line_bot_api.reply_message(event.reply_token, TextSendMessage(text=(
+            f"✅ กลุ่มนี้จะได้รายงานบิลพร้อมเพย์ที่ยังไม่มีสลิปของเมื่อคืน ทุกวัน {SLIP_CHECK_HOUR:02d}:00"
+            if on else "🔕 ปิดรายงานเช็คสลิปอัตโนมัติแล้ว (พิมพ์ 'เช็คสลิป' ดูเองได้เสมอ)")))
         return
     # เช็คบิลพร้อมเพย์ที่ยังไม่มีสลิป: 'เช็คสลิป' หรือ 'เช็คสลิป 2026-12-18' (ตอบด้วย reply = ไม่กินโควต้า)
     if group_id not in PAYABLE_GROUPS and (_low_tr == "เช็คสลิป" or _low_tr.startswith("เช็คสลิป ")):
