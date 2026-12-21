@@ -1469,6 +1469,15 @@ def _parse_slip_dt_text(text):
         return None
 
 
+def _fix_dt_by_ref(dt_iso, ref):
+    """แก้เดือน/ปีที่ AI อ่านผิดด้วยวันที่ที่ธนาคารฝังไว้ในเลขอ้างอิง — ตรรกะอยู่ที่ slip_match.fix_dt_by_ref (มีเทส)"""
+    import slip_match
+    fixed = slip_match.fix_dt_by_ref(dt_iso, ref, datetime.now(TZ).date())
+    if fixed != dt_iso:
+        print(f"[slip] วันที่: อ่านได้ {dt_iso!r} แต่เลขอ้างอิง {ref!r} บอกวันที่อื่น → ใช้ {fixed!r}", flush=True)
+    return fixed
+
+
 def resolve_slip_datetime(info: dict, image_bytes=None, dining=False, reread=None):
     """ตัดสิน 'วันเวลาบนสลิป' ให้จบในที่เดียว — ปลายน้ำทุกจุดเห็นค่าที่ผ่านตาข่ายแล้วเสมอ
 
@@ -1518,6 +1527,7 @@ def resolve_slip_datetime(info: dict, image_bytes=None, dining=False, reread=Non
         except Exception as e:
             print(f"[slip] อ่านวันที่ซ้ำไม่สำเร็จ: {e} — ใช้ผลเดิม", flush=True)
     kept = _sane_slip_dt(info.get("datetime"))
+    kept = _fix_dt_by_ref(kept, info.get("ref_number"))
     if raw and not kept:
         info["_dt_rejected"] = str(raw)
     info["datetime"] = kept
@@ -5371,6 +5381,103 @@ def maybe_send_payable_summary():
             print(f"[payable-summary] {failed} กลุ่มส่งไม่สำเร็จ — retry รอบหน้า", flush=True)
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# เช็คสลิปพร้อมเพย์รายบิล (Easy POS ↔ สลิปในบอท) — บอกว่าบิลพร้อมเพย์ใบไหนยังไม่มีสลิป ให้พนักงานตาม
+# ทำไม: ธ.ค. 69 ยอดสลิปต่ำกว่าพร้อมเพย์ของ Easy POS ทุกวัน (18–77%) · ยอดรวมบอกไม่ได้ว่าใบไหนหาย
+# ตรรกะจับคู่อยู่ที่ slip_match.py (โค้ดล้วน มีเทส) · ตรงนี้แค่ดึงข้อมูล + ส่ง
+# ══════════════════════════════════════════════════════════════════════════════
+# กลุ่มที่ให้ส่งรายงานอัตโนมัติ — ตั้งได้ 2 ทาง: พิมพ์ 'เปิดเช็คสลิปอัตโนมัติ' ในกลุ่มนั้น (ชนะ env) หรือ env นี้
+# ไม่ตั้งทั้งคู่ = ไม่ส่งเอง (คำสั่ง 'เช็คสลิป' ในกลุ่มยังใช้ได้เสมอ)
+SLIP_CHECK_GROUP = os.environ.get("SLIP_CHECK_GROUP", "").strip()
+SLIP_CHECK_HOUR = int(os.environ.get("SLIP_CHECK_HOUR", "11"))   # ส่งของ 'เมื่อคืน' กี่โมง (กรอบ 3 ชม.)
+_easypos_fetch = None
+
+
+def _is_promptpay(method) -> bool:
+    m = str(method or "").lower()
+    return "prom" in m or "พร้อมเพย์" in m or "โอน" in m
+
+
+def _easypos_pp_bills(biz: str):
+    """บิล Easy POS ของวันทำการ biz ที่มีส่วนจ่ายพร้อมเพย์ (ตาราง easypos_sale ในฐาน POS)"""
+    global _easypos_fetch
+    url = os.environ.get("POS_DATABASE_URL", "").strip()
+    if not url:
+        raise RuntimeError("ยังไม่ได้ตั้ง POS_DATABASE_URL — ดึงบิล Easy POS ไม่ได้")
+    if _easypos_fetch is None:
+        import psycopg2
+        from mcp_pos import pg_easypos
+        _easypos_fetch = pg_easypos(url, psycopg2)
+    out = []
+    for r in _easypos_fetch(biz, biz):
+        pays = [p for p in (r.get("payments") or []) if p.get("active") is not False]
+        pp = sum(float(p.get("amount") or 0) for p in pays if _is_promptpay(p.get("method")))
+        if pp > 0:
+            out.append({"no": r.get("sale_num"), "time": str(r.get("sale_time") or ""),
+                        "table": r.get("table_name"), "pp": pp, "net": float(r.get("total") or 0)})
+    return out
+
+
+def _slips_for_biz(biz: str):
+    """สลิปที่ไม่ถูกตีตก (ทุกบัญชีของร้าน) ที่เป็นของวันทำการ biz — รวมใบที่โอนหลังเที่ยงคืนก่อนตี 3"""
+    import slip_match
+    nxt = (date.fromisoformat(biz) + timedelta(days=1)).isoformat()
+    groups = _slip_allow() or SLIP_GROUPS
+    where, params = "slip_date IN (?,?) AND verdict != 'FAIL'", [biz, nxt]
+    if groups:
+        where += " AND group_id IN (%s)" % ",".join("?" * len(groups))
+        params += list(groups)
+    with _db() as conn:
+        rows = [dict(r) for r in conn.execute(
+            f"SELECT slip_date, slip_datetime, amount, sender, account_label FROM slips WHERE {where}",
+            tuple(params)).fetchall()]
+    out = []
+    for r in rows:
+        if slip_match.slip_biz_day(r["slip_date"], r["slip_datetime"]) != biz:
+            continue
+        out.append({"time": slip_match.slip_time(r["slip_date"], r["slip_datetime"]),
+                    "amount": float(r["amount"] or 0), "account": r.get("account_label"), "sender": r.get("sender")})
+    return out
+
+
+def build_slip_check(biz: str) -> str:
+    import slip_match
+    return slip_match.build_report(biz, slip_match.match(_easypos_pp_bills(biz), _slips_for_biz(biz)))
+
+
+def _slip_check_default_day() -> str:
+    import slip_match
+    return slip_match.default_day(datetime.now(TZ))
+
+
+def maybe_send_slip_check():
+    """ส่งรายงานบิลพร้อมเพย์ที่ไม่มีสลิปของ 'เมื่อคืน' วันละครั้ง ในกรอบ [SLIP_CHECK_HOUR, +3 ชม.)
+    ดึงข้อมูลพัง = ส่งข้อความบอกว่าเช็คไม่ได้ (ห้ามเงียบ — เงียบหน้าตาเหมือน 'ครบทุกบิล')
+    push พลาด = ไม่มาร์ค → ping รอบหน้าลองใหม่"""
+    target = _get_meta("slip_check_group") or SLIP_CHECK_GROUP
+    if not target or target == "off":
+        return
+    now = datetime.now(TZ)
+    if not (SLIP_CHECK_HOUR <= now.hour < min(SLIP_CHECK_HOUR + 3, 24)):
+        return
+    today = now.date().isoformat()
+    with _report_lock:
+        if _get_meta("last_slip_check_date") == today:
+            return
+        biz = (now.date() - timedelta(days=1)).isoformat()
+        try:
+            text = build_slip_check(biz)
+        except Exception as e:
+            text = f"⚠️ เช็คสลิปพร้อมเพย์ {biz} ไม่สำเร็จ: {str(e)[:200]}\nลองพิมพ์ 'เช็คสลิป {biz}' อีกครั้งภายหลัง"
+            print(f"[slip-check] build FAILED {biz}: {e}", flush=True)
+        try:
+            _push(target, TextSendMessage(text=text))
+            _set_meta("last_slip_check_date", today)
+            print(f"[slip-check] sent {biz} → {target}", flush=True)
+        except Exception as e:
+            print(f"[slip-check] push FAILED: {e} — retry รอบ ping ถัดไป", flush=True)
+
+
 def _report_backup_loop():
     """thread สำรอง — เผื่อ UptimeRobot ไม่ ping; เช็คทุก ~5 นาที"""
     while True:
@@ -5381,6 +5488,7 @@ def _report_backup_loop():
         try:
             _check_memory()           # เฝ้า memory ทุก ~5 นาที → เตือนแอดมินถ้าใกล้ลิมิต
             maybe_send_resv_summary()
+            maybe_send_slip_check()
             maybe_send_daily_report()
             maybe_send_payable_summary()
             maybe_send_inbound_canary()
@@ -8012,6 +8120,28 @@ def handle_text(event):
             line_bot_api.reply_message(event.reply_token, TextSendMessage(
                 text=f"❌ ส่งรายงานไม่สำเร็จ: {e}\n(ปลายทาง {dest} — เช็คว่า OA ของกลุ่มนั้นอยู่ในกลุ่ม + token ถูก)"))
         return
+    # เลือกกลุ่มที่รับรายงานเช็คสลิปอัตโนมัติ (วันละครั้ง SLIP_CHECK_HOUR) — มีได้กลุ่มเดียว
+    if group_id not in PAYABLE_GROUPS and _low_tr in ("เปิดเช็คสลิปอัตโนมัติ", "ปิดเช็คสลิปอัตโนมัติ"):
+        on = _low_tr.startswith("เปิด")
+        _set_meta("slip_check_group", group_id if on else "off")
+        line_bot_api.reply_message(event.reply_token, TextSendMessage(text=(
+            f"✅ กลุ่มนี้จะได้รายงานบิลพร้อมเพย์ที่ยังไม่มีสลิปของเมื่อคืน ทุกวัน {SLIP_CHECK_HOUR:02d}:00"
+            if on else "🔕 ปิดรายงานเช็คสลิปอัตโนมัติแล้ว (พิมพ์ 'เช็คสลิป' ดูเองได้เสมอ)")))
+        return
+    # เช็คบิลพร้อมเพย์ที่ยังไม่มีสลิป: 'เช็คสลิป' หรือ 'เช็คสลิป 2026-12-18' (ตอบด้วย reply = ไม่กินโควต้า)
+    if group_id not in PAYABLE_GROUPS and (_low_tr == "เช็คสลิป" or _low_tr.startswith("เช็คสลิป ")):
+        d = _slip_check_default_day()
+        for p in text.split()[1:]:
+            try:
+                datetime.strptime(p, "%Y-%m-%d"); d = p; break
+            except ValueError:
+                continue
+        try:
+            msg = build_slip_check(d)
+        except Exception as e:
+            msg = f"⚠️ เช็คสลิปพร้อมเพย์ {d} ไม่สำเร็จ: {str(e)[:200]}"
+        line_bot_api.reply_message(event.reply_token, TextSendMessage(text=msg[:4900]))
+        return
     # กลุ่มเจ้าหนี้การค้า → จัดการบัญชีหนี้ (บิล/จ่าย/สรุป) แล้วจบ ไม่ทำระบบสลิป/จองปกติ
     if group_id in PAYABLE_GROUPS:
         handle_payable_text(event, text, group_id)
@@ -8376,6 +8506,7 @@ def health():
     try:
         _check_memory()
         maybe_send_resv_summary()
+        maybe_send_slip_check()
         maybe_send_daily_report()
         maybe_send_payable_summary()
         _payable_flush_all_pending()
