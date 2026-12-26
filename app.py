@@ -2809,10 +2809,59 @@ def _resv_when_label(r: dict) -> str:
     return f"{day} {tm}" if tm else day
 
 
+# จำนวนคนที่ 'อ่านได้แน่ๆ' เท่านั้น: '60 ท่าน' · '10' · '8คน' · '5-6 คน' · '5 ถึง 6' · 'ประมาณ 10 คน'
+# แบบอื่น ('ผู้ใหญ่ 4 เด็ก 2' · '10+') ไม่เดา — โชว์ตามเดิมและไม่เอาเข้ายอดรวม
+_RESV_PEOPLE_RE = re.compile(
+    r"\s*(?:จำนวน\s*)?(ประมาณ|ราวๆ|ราว|~)?\s*(\d{1,4})(?:\s*(?:-|–|—|~|ถึง)\s*(\d{1,4}))?"
+    r"\s*(?:คน|ท่าน|ที่นั่ง|ที่|pax)?\s*" + _TH_PARTICLE + r"?\s*", re.I)
+
+
+def _resv_people_range(s):
+    """จำนวนคนของจองหนึ่งใบ → (ต่ำสุด, สูงสุด) · ไม่ระบุ/อ่านไม่ชัด = None ('ไม่รู้' ไม่ใช่ 0)"""
+    m = _RESV_PEOPLE_RE.fullmatch(str(s or ""))
+    if not m:
+        return None
+    a = int(m.group(2))
+    b = int(m.group(3)) if m.group(3) else a
+    return (min(a, b), max(a, b)) if a and b else None
+
+
+def _resv_people_label(s) -> str:
+    """จำนวนคนไว้โชว์ในสรุป — หน่วย 'คน' เหมือนกันทุกใบ (ในฐานมีทั้ง '60 ท่าน' '10' '8คน')"""
+    t = str(s or "").strip()
+    rng = _resv_people_range(t)
+    if rng:
+        approx = "ประมาณ " if _RESV_PEOPLE_RE.fullmatch(t).group(1) else ""
+        return f"{approx}{_resv_range_text(*rng)} คน"
+    # อ่านเป็นเลขเดียวไม่ได้ → โชว์ตามที่พนักงานเขียน เติมหน่วยเฉพาะเมื่อมีเลขแต่ไม่มีหน่วย
+    return f"{t} คน" if re.search(r"\d", t) and not re.search(r"คน|ท่าน|ที่นั่ง", t) else t
+
+
+def _resv_range_text(lo: int, hi: int) -> str:
+    return f"{lo:,}" if lo == hi else f"{lo:,}-{hi:,}"
+
+
+def _resv_people_total(rows) -> str:
+    """'120 คน' · มีจองเป็นช่วง → '125-126 คน' · ใบที่ไม่รู้จำนวน → บอกเลขจองที่ยังไม่ได้รวม
+
+    ห้ามนับใบที่ไม่รู้เป็น 0 เงียบๆ — ร้านจะเตรียมโต๊ะ/ของขาดโดยไม่รู้ตัว"""
+    known, unknown = [], []
+    for r in rows:
+        rng = _resv_people_range(r.get("people"))
+        if rng:
+            known.append(rng)
+        else:
+            unknown.append(f"#{r.get('id')}")
+    if not known:
+        return f"ไม่ทราบจำนวนคน ({', '.join(unknown)})"
+    out = f"{_resv_range_text(sum(a for a, _ in known), sum(b for _, b in known))} คน"
+    return out + (f" (ยังไม่รวม {', '.join(unknown)} ไม่ทราบจำนวน)" if unknown else "")
+
+
 def _resv_line(r: dict, clash: dict = None) -> str:
     icon = "✅" if r.get("status") == "CONFIRMED" else "⏳"
     cust = r.get("customer") or "?"
-    ppl  = f" {r['people']}" if r.get("people") else ""
+    ppl  = f" {_resv_people_label(r['people'])}" if r.get("people") else ""
     _wl  = _resv_when_label(r)
     when = f" | {_wl}" if _wl else ""
     zone = f" | {r['table_no']}" if r.get("table_no") else ""
@@ -2880,11 +2929,18 @@ def build_resv_summary(notify_group=None, title="📋 สรุปการจ�
                 clash.setdefault(_b["id"], []).append(_a["id"])
     lines = [title, "─────────────────",
              f"ทั้งหมด {len(rows)} | ✅ คอนเฟิร์ม {confirmed} | ⏳ รอ {len(rows) - confirmed}"]
+    today_rows = [r for r in rows if r.get("resv_date") == today] if upcoming else []
+    later_rows = [r for r in rows if r.get("resv_date") != today] if upcoming else []
+    if upcoming:
+        # แยกยอดคนวันนี้/ล่วงหน้า — รวมก้อนเดียวจะอ่านผิดว่าคืนนี้มีลูกค้าเท่านั้น
+        heads = [f"{label} {_resv_people_total(part)}"
+                 for label, part in (("รวมวันนี้", today_rows), ("ล่วงหน้า", later_rows)) if part]
+        lines.append("👥 " + " | ".join(heads))
+    else:
+        lines.append(f"👥 รวม {_resv_people_total(rows)}")
     if clash:
         lines.append(f"🔴 โต๊ะซ้ำ {len(clash)} รายการ — ดู ⚠️ ข้างล่าง")
     if upcoming:
-        today_rows = [r for r in rows if r.get("resv_date") == today]
-        later_rows = [r for r in rows if r.get("resv_date") != today]
         if today_rows:
             lines += ["", f"📍 วันนี้ ({len(today_rows)})"] + [_resv_line(r, clash) for r in today_rows]
         if later_rows:

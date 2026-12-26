@@ -2376,6 +2376,95 @@ class TestResvSummaryShowsWholeShop(unittest.TestCase):
         self.assertIn("ไม่มีการจอง", app.build_resv_summary(None, "x", upcoming=True))
 
 
+class TestResvSummaryHeadcount(unittest.TestCase):
+    """สรุปจองต้องบอกจำนวนคนรวม และทุกใบขึ้นหน่วย 'คน' เหมือนกัน
+
+    เคสจริง 26 ธ.ค. 69: 6 จองเก็บไว้เป็น '60 ท่าน' '10 คน' '20 ท่าน' '10' '12' '8คน' = 120 คน"""
+
+    G = "Gheadcount"
+
+    def setUp(self):
+        with app._db() as conn:
+            conn.execute("DELETE FROM reservations")
+            conn.commit()
+
+    tearDown = setUp
+
+    def _add(self, customer, people, days_ahead=0):
+        with app._db() as conn:
+            conn.execute(
+                "INSERT INTO reservations (origin_group_id, notify_group_id, customer, people, resv_date, "
+                "resv_datetime, status, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                (self.G, self.G, customer, people, _d(-days_ahead), "18:00", "CONFIRMED",
+                 datetime.now(app.TZ).isoformat()))
+            rid = conn.execute("SELECT MAX(id) AS i FROM reservations").fetchone()["i"]
+            conn.commit()
+        return rid
+
+    def _real_day(self):
+        for c, p in (("ลูกค้า1", "60 ท่าน"), ("ลูกค้า2", "10 คน"), ("ลูกค้า3", "20 ท่าน"),
+                     ("ลูกค้า4", "10"), ("ลูกค้า5", "12"), ("ลูกค้า6", "8คน")):
+            self._add(c, p)
+
+    def test_real_day_total_and_units(self):
+        self._real_day()
+        out = app.build_resv_summary(None, "x")
+        self.assertIn("\n👥 รวม 120 คน\n", out)
+        for want in ("ลูกค้า1 60 คน |", "ลูกค้า2 10 คน |", "ลูกค้า3 20 คน |",
+                     "ลูกค้า4 10 คน |", "ลูกค้า5 12 คน |", "ลูกค้า6 8 คน |"):
+            self.assertIn(want, out)
+        self.assertNotIn("ท่าน", out)
+
+    def test_stored_value_is_not_changed(self):
+        rid = self._add("ลูกค้า1", "60 ท่าน")
+        app.build_resv_summary(None, "x")
+        with app._db() as conn:
+            row = conn.execute("SELECT people FROM reservations WHERE id=?", (rid,)).fetchone()
+        self.assertEqual(row["people"], "60 ท่าน")
+
+    def test_range_gives_range_total(self):
+        self._add("ก", "5-6 คน")
+        self._add("ข", "10")
+        out = app.build_resv_summary(None, "x")
+        self.assertIn("👥 รวม 15-16 คน", out)
+        self.assertIn("ก 5-6 คน", out)
+
+    def test_unknown_is_named_not_counted_as_zero(self):
+        self._add("ก", "10")
+        a = self._add("ข", None)
+        b = self._add("ค", "ผู้ใหญ่ 4 เด็ก 2")
+        out = app.build_resv_summary(None, "x")
+        self.assertIn(f"👥 รวม 10 คน (ยังไม่รวม #{a}, #{b} ไม่ทราบจำนวน)", out)
+        self.assertIn("ค ผู้ใหญ่ 4 เด็ก 2 คน", out)
+
+    def test_all_unknown_does_not_say_zero(self):
+        rid = self._add("ก", None)
+        out = app.build_resv_summary(None, "x")
+        self.assertIn(f"👥 รวม ไม่ทราบจำนวนคน (#{rid})", out)
+        self.assertNotIn("0 คน", out)
+
+    def test_upcoming_splits_today_and_later(self):
+        self._add("ก", "10")
+        self._add("ข", "7 ท่าน", days_ahead=3)
+        out = app.build_resv_summary(None, "x", upcoming=True)
+        self.assertIn("👥 รวมวันนี้ 10 คน | ล่วงหน้า 7 คน", out)
+
+    def test_upcoming_with_only_later(self):
+        self._add("ข", "7 ท่าน", days_ahead=3)
+        out = app.build_resv_summary(None, "x", upcoming=True)
+        self.assertIn("👥 ล่วงหน้า 7 คน", out)
+        self.assertNotIn("วันนี้", out)
+
+    def test_people_range_parsing(self):
+        for s, want in (("60 ท่าน", (60, 60)), ("8คน", (8, 8)), ("5 ถึง 6", (5, 6)), ("6–5 คน", (5, 6)),
+                        ("10ที่ค่ะ", (10, 10)), ("ประมาณ 10 คน", (10, 10)), ("๑๒ คน", (12, 12)),
+                        ("", None), (None, None), ("0", None), ("10+", None), ("4+2 คน", None),
+                        ("0812345678", None)):
+            self.assertEqual(app._resv_people_range(s), want, s)
+        self.assertEqual(app._resv_people_label("ประมาณ 10 ท่าน"), "ประมาณ 10 คน")
+        self.assertEqual(app._resv_people_label("10+"), "10+ คน")
+
+
 class TestCarryHeaderIsCommandOnly(PayableTestCase):
     """หัวบล็อก 'ค้าง' ต้องเป็นคำสั่ง ไม่ใช่ประโยคที่บังเอิญมีคำนั้น
 
