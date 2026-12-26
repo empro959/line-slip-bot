@@ -522,6 +522,8 @@ class _Conn:
         return cur.lastrowid
     def commit(self):
         self._raw.commit()
+    def rollback(self):
+        self._raw.rollback()
     def __enter__(self):
         return self
     def __exit__(self, exc_type, exc, tb):
@@ -3202,18 +3204,119 @@ def _exact_combo(lines, target: float):
     return [lines[i] for i in hit] if hit else None
 
 
+# เงินจ่ายลอยมากกว่านี้ = ไม่จับชุดให้ — ยิ่งหลายก้อน ยิ่งมีชุดที่ 'บังเอิญ' บวกได้เท่าบิลใบใดใบหนึ่ง
+_COMBO_MAX_FLOATS = int(os.environ.get("PAYABLE_COMBO_MAX_FLOATS", "6"))
+
+
+def _float_combos(bills, floats, amount: float, pay_date: str, only_dates=None):
+    """จ่ายบิลใบเดียวเป็นหลายก้อน: 'เงินจ่ายที่ยังไม่ผูก' + ก้อนที่เพิ่งเข้ามา = ยอดค้างของบิลใบเดียวพอดี
+    (เจ้าของตกลง 2026-12-26 · เคสจริง: จ่าย 6,250 (23/12) + 90 (24/12) = บิล 23/12 6,340)
+
+    bills / floats = [{id, doc_date, left}] · only_dates = วันของบิลที่คนโน้ตไว้ (None = ทั้งบัญชี)
+    คืน (match, options) — แต่ละตัวเลือก = {"bill", "floats", "new": ก้อนใหม่อยู่ในชุดนี้ไหม}
+      match   = ชุดเดียวที่เป็นไปได้ → ผูกได้เลย
+      options = มีได้มากกว่า 1 แบบ → **ห้ามเดา** ต้องถามคน (match เป็น None)
+    🔴 'ชุดเดียว' นับรวมชุดของเงินเก่าล้วนๆ ที่แย่งบิล/แย่งเงินก้อนเดียวกันด้วย
+       เช่น 6,250 ก้อนเก่า ตรงกับบิลอีกใบพอดีอยู่แล้ว = ไม่รู้ว่าเป็นของใบไหน
+    เงินที่โอน 'ก่อนวันของบิล' ไม่นับ — จ่ายบิลที่ยังไม่มีไม่ได้"""
+    if not bills or not floats:
+        return None, []
+    if len(floats) > _COMBO_MAX_FLOATS:
+        print(f"[payable] เงินจ่ายลอย {len(floats)} ก้อน (เกิน {_COMBO_MAX_FLOATS}) — ไม่จับชุดให้", flush=True)
+        return None, []
+
+    def cents(v):
+        return int(round(float(v) * 100))
+
+    by_left = {}
+    for b in bills:
+        by_left.setdefault(cents(b["left"]), []).append(b)
+    new_cents = cents(amount)
+    hits, others = [], []       # hits = ชุดที่มีก้อนใหม่ · others = เงินเก่าล้วนที่ลงบิลอื่นได้พอดี
+    for k in range(1, len(floats) + 1):
+        for combo in itertools.combinations(floats, k):
+            total = sum(cents(f["left"]) for f in combo)
+            first = min(f["doc_date"] or "" for f in combo)
+            for b in by_left.get(total + new_cents, ()):
+                if (b["doc_date"] <= min(first, pay_date)
+                        and (not only_dates or b["doc_date"] in only_dates)):
+                    hits.append({"bill": b, "floats": list(combo), "new": True})
+            for b in by_left.get(total, ()):
+                if b["doc_date"] <= first:
+                    others.append({"bill": b, "floats": list(combo), "new": False})
+    if not hits:
+        return None, []
+    bill_ids = {h["bill"]["id"] for h in hits}
+    pay_ids  = {f["id"] for h in hits for f in h["floats"]}
+    clash = [o for o in others if o["bill"]["id"] in bill_ids or pay_ids & {f["id"] for f in o["floats"]}]
+    if len(hits) == 1 and not clash:
+        return hits[0], []
+    return None, hits + clash
+
+
+def _payable_float_combos(conn, group_id: str, amount: float, pay_date: str = None, only_dates=None):
+    """อ่านบิลค้าง + เงินจ่ายที่ยังไม่ผูกจากฐาน แล้วให้ _float_combos ตัดสิน"""
+    bills = [{"id": r["id"], "doc_date": r["doc_date"], "amount": float(r["amount"] or 0),
+              "paid": float(r["paid"] or 0), "left": float(r["amount"] or 0) - float(r["paid"] or 0)}
+             for r in conn.execute(
+                 "SELECT id, doc_date, amount, COALESCE(paid,0) paid FROM payable_bills "
+                 "WHERE group_id=? AND (amount - COALESCE(paid,0))>0.01 ORDER BY doc_date, id",
+                 (group_id,)).fetchall()]
+    floats = [{"id": r["id"], "doc_date": r["doc_date"], "allocated": float(r["allocated"] or 0),
+               "note": r["settle_note"], "left": float(r["amount"] or 0) - float(r["allocated"] or 0)}
+              for r in conn.execute(
+                  "SELECT id, doc_date, amount, COALESCE(allocated,0) allocated, settle_note FROM payable_payments "
+                  "WHERE group_id=? AND (amount - COALESCE(allocated,0))>0.01 ORDER BY doc_date, id",
+                  (group_id,)).fetchall()]
+    return _float_combos(bills, floats, amount,
+                         pay_date or datetime.now(TZ).date().isoformat(), only_dates)
+
+
+def _payable_combo_options(group_id: str, pay_for_date, amount: float,
+                           left_after: float = None, from_memo: bool = False, pay_date: str = None) -> list:
+    """ชุดที่เป็นไปได้มากกว่า 1 แบบ — ไว้ถามคน · นิยามเดียวกับด่านใน _payable_settle ข้อ (2b) เป๊ะ
+    เรียก 'หลัง settle ไม่ตัดให้ และก่อนบันทึกก้อนใหม่' เท่านั้น"""
+    if left_after is not None:
+        return []
+    dates = [pay_for_date] if isinstance(pay_for_date, str) else list(pay_for_date or [])
+    dates = [d for d in dates if d]
+    with _db() as conn:
+        return _payable_float_combos(conn, group_id, amount, pay_date, dates if from_memo else None)[1]
+
+
+def _payable_combo_question(amount: float, options: list) -> str:
+    def dm(d):
+        return _ddmmyy(d)[:5]
+    lines = []
+    for i, o in enumerate(options[:6]):
+        parts = [f"{dm(f['doc_date'])} {f['left']:,.2f}" for f in o["floats"]]
+        if o["new"]:
+            parts.append(f"ก้อนนี้ {amount:,.2f}")
+        lines.append(f"   {chr(9312+i)} {' + '.join(parts)} = บิล {dm(o['bill']['doc_date'])} ค้าง {o['bill']['left']:,.2f}")
+    if len(options) > 6:
+        lines.append(f"   … และอีก {len(options) - 6} แบบ")
+    return (f"❓ จ่าย {amount:,.2f} — รวมกับเงินที่จ่ายไว้ก่อนแล้วตรงกับบิลได้หลายแบบ บอทเลือกเองไม่ได้:\n"
+            + "\n".join(lines) +
+            "\n👉 พิมพ์ทีละก้อน  ย้ายจ่าย <วัน> <ยอดจ่าย> ไปบิล <วัน> <ยอดบิล>\n"
+            "✅ ยอดรวมค้างจ่ายถูกต้องแล้ว — ที่ยังไม่รู้คือ 'ใบไหน' เท่านั้น")
+
+
 def _payable_settle(group_id: str, pay_for_date, amount: float,
-                    left_after: float = None, from_memo: bool = False):
+                    left_after: float = None, from_memo: bool = False, pay_date: str = None):
     """ตัดยอดจ่ายเข้ากับ 'บรรทัดบิล/ค้าง' โดยตรง — ลำดับการเลือกใบ (เจ้าของตกลง 2026-08-13
       · เพิ่มข้อ (1c) และด่านกำกวม เจ้าของตกลง 2026-11-10):
       (1) ยอดค้างตรงเป๊ะ 'ในวันที่ที่โน้ตบนสลิป'
       (1c) โน้ตบอก 'ค้าง N' → ใบที่ 'ค้าง − จ่าย = N' พอดี  ← คนเขียนเอง ชัวร์กว่าทุกข้อที่เหลือ
       (2) ยอดค้างตรงเป๊ะ 'ทั้งบัญชี' เก่าสุดก่อน — **ข้ามถ้าวันที่มาจากโน้ตคน** (from_memo)
+      (2b) เงินจ่ายที่ยังไม่ผูก + ก้อนนี้ = ยอดค้างของบิลใบเดียวพอดี → ผูกให้ทั้งชุด (เจ้าของตกลง 2026-12-26)
+          ตรงได้หลายใบ/หลายชุด = ไม่ผูก ให้คนบอก · โน้ตคนระบุวัน = ดูเฉพาะบิลวันนั้น
+          โน้ตบอก 'ค้าง N' = คนบอกว่ายังไม่ครบใบ → ข้ามข้อนี้
       (3) ไม่มีใบยอดตรง → FIFO บิลของวันที่ที่โน้ตไว้ (ตัดบางส่วนได้)
           ⚠️ เว้นแต่ 'เลือกไม่ได้' = มีบิลค้างมากกว่า 1 ใบที่ยอดค้างมากกว่ายอดจ่าย
              (จ่ายก้อนนี้ลงใบไหนก็ได้ทั้งนั้น) → ไม่ตัดเลย ให้คนบอกว่าใบไหน
 
     left_after = ยอดใน 'ค้าง N' บนโน้ต (เหลือค้างหลังจ่ายใบนี้) · from_memo = วันที่มาจากโน้ตคน ไม่ใช่ AI
+    pay_date = วันของเงินก้อนนี้ (ค่าเดียวกับ doc_date ที่จะบันทึก · None = วันนี้)
     'ยอดตรงเป๊ะชนะวันที่' เพราะร้านจ่ายเป็นรายใบ — วันที่ที่ AI อ่านจากสลิปมักเป็นวันโอน ไม่ใช่วันของบิล
     จ่ายครบ = ลบบรรทัดนั้น, จ่ายบางส่วน = ลดยอดบรรทัดเหลือเท่าที่ค้าง (เรียงค้างยกมาก่อน แล้ว FIFO)
     คืน (allocated_total, [ข้อความสรุปบรรทัดที่ตัด], settle_note) — ส่วนที่ตัดได้จะถูกหักจาก amount ที่ลดยอดรวม กันนับซ้ำ
@@ -3292,7 +3395,40 @@ def _payable_settle(group_id: str, pay_for_date, amount: float,
             # ของเดิมจำกัดเฉพาะวันที่โน้ต → ไปตัดบางส่วนบิล 12/08 (15,091) ผิดใบ บิล 03/08 ค้างค้างอยู่
             rows = conn.execute(_EXACT + _EXACT_ORDER,
                                 (group_id, float(amount), _PAYABLE_CARRY_NOTE)).fetchall()
-        if not rows and pay_dates:
+        combo_unsure = False
+        if not rows and left_after is None:
+            # (2b) จ่ายบิลใบเดียวเป็นหลายก้อน — ต้องมาก่อน (3) ไม่งั้นก้อนปิดท้ายไปตัดบางส่วนของบิลวันอื่น
+            # เคสจริง 23/12/26: วันนั้นมีบิล 6,340 กับ 8,798 · จ่าย 6,250 เลือกไม่ได้ → ลอย
+            #   วันถัดมาจ่ายอีก 90 → 6,250 + 90 = 6,340 พอดี ชี้ใบได้แล้ว ไม่ต้องเดา
+            match, opts = _payable_float_combos(conn, group_id, amount, pay_date,
+                                                pay_dates if from_memo else None)
+            if match:
+                b = match["bill"]
+                moved = sum(f["left"] for f in match["floats"])
+                ok = conn.execute(
+                    "UPDATE payable_bills SET paid=COALESCE(paid,0)+? WHERE id=? AND ABS(COALESCE(paid,0)-?)<0.01",
+                    (moved, b["id"], b["paid"])).rowcount == 1
+                for f in match["floats"]:
+                    note = ",".join(x for x in (f["note"], fdate_short(b["doc_date"])) if x)
+                    ok = ok and conn.execute(
+                        "UPDATE payable_payments SET allocated=COALESCE(allocated,0)+?, settle_note=? "
+                        "WHERE id=? AND ABS(COALESCE(allocated,0)-?)<0.01",
+                        (f["left"], note, f["id"], f["allocated"])).rowcount == 1
+                if ok:
+                    rows = [{"id": b["id"], "doc_date": b["doc_date"], "amount": b["amount"],
+                             "paid": b["paid"] + moved}]
+                    print(f"[payable] จับคู่เงินจ่าย {len(match['floats']) + 1} ก้อน "
+                          f"({' + '.join(format(f['left'], ',.2f') for f in match['floats'])} + {amount:,.2f}) "
+                          f"→ บิล {b['doc_date']} ยอด {b['amount']:,.2f}", flush=True)
+                else:      # สลิปอีกใบเพิ่งแตะแถวเดียวกัน → ถอยทั้งชุด ปล่อยลอยไว้ (ยอดรวมยังถูก)
+                    conn.rollback()
+                    combo_unsure = True
+                    print(f"[payable] ⚠️ จับชุดชนกับรายการที่เข้าพร้อมกัน — ไม่ผูกให้ group={group_id}", flush=True)
+            elif opts and not from_memo:
+                combo_unsure = True
+                print(f"[payable] ⚠️ เลือกไม่ได้: จ่าย {amount:,.2f} รวมกับเงินลอยแล้วตรงได้ {len(opts)} แบบ "
+                      f"— ไม่ตัดให้ รอคนชี้ใบ", flush=True)
+        if not rows and pay_dates and not combo_unsure:
             # (3) ไม่มีใบ/ชุดยอดตรงเลย → ตัดบิลของ 'ทุกวันที่ที่โน้ตไว้' แบบ FIFO (ตัดบางส่วนได้)
             _ph = ",".join("?" * len(pay_dates))
             rows = conn.execute(
@@ -3680,7 +3816,8 @@ def _payable_reconcile(acct: str):
 
     # (1) จับคู่ใหม่ในหน่วยความจำ — 'มิเรอร์ _payable_settle' ลำดับเดียวกันเป๊ะ (เจ้าของตกลง 2026-08-13):
     #     (1) ยอดค้างตรงเป๊ะ 'วันเดียวกับจ่าย'  (2) ยอดค้างตรงเป๊ะ 'ทั้งบัญชี' ค้างยกมาก่อน แล้วเก่าสุด
-    #     (3) ไม่มีใบยอดตรง → FIFO บิลวันเดียวกับจ่าย (ตัดบางส่วนได้)
+    #     (2b) จ่ายก้อนก่อนหน้าที่ยังไม่ผูก + ก้อนนี้ = บิลใบเดียวพอดี → ผูกทั้งชุด · ตรงได้หลายแบบ = ปล่อยลอย
+    #     (3) ไม่มีใบยอดตรง → FIFO บิลวันเดียวกับจ่าย (ตัดบางส่วนได้) · ลงใบไหนก็ได้ (ด่านกำกวม) = ปล่อยลอย
     #     ถ้ากติกาต่างจาก settle สั่ง 'จัดยอดใหม่' จะย้ายการตัดที่ settle ทำถูกไว้ กลับไปผิดใบ (ยอดรวมไม่เพี้ยน แต่ผิดใบ)
     def _left(b):
         return float(b["amount"] or 0) - b["new_paid"]
@@ -3715,15 +3852,31 @@ def _payable_reconcile(acct: str):
             raise ValueError(f"ฉีดยอดจ่ายบิลเก่ากลับไม่ครบ (เหลือ {remaining:,.2f})")
 
     # (1.2) จับคู่ใหม่ด้วยโควตาที่เหลือของแต่ละจ่าย (amount − ที่จองให้ orphan)
-    for p in pays:
+    for i, p in enumerate(pays):
         remaining = float(p["amount"] or 0) - p["new_alloc"]
         if remaining <= 0.01:
             continue
         same_day = [b for b in bills if b["doc_date"] == p["doc_date"]]
         cands = _exact(same_day, remaining) or _exact(bills, remaining)
         if not cands:
-            cands = [b for b in same_day if _left(b) > 0.01]
-            cands.sort(key=lambda b: (0 if b["note"] == _PAYABLE_CARRY_NOTE else 1, b["id"]))
+            match, opts = _float_combos(
+                [{"id": b["id"], "doc_date": b["doc_date"], "left": _left(b), "row": b}
+                 for b in bills if _left(b) > 0.01],
+                [{"id": q["id"], "doc_date": q["doc_date"], "left": float(q["amount"] or 0) - q["new_alloc"], "row": q}
+                 for q in pays[:i] if float(q["amount"] or 0) - q["new_alloc"] > 0.01],
+                remaining, p["doc_date"])
+            if match:
+                b = match["bill"]["row"]
+                for f in match["floats"]:
+                    b["new_paid"]         += f["left"]
+                    f["row"]["new_alloc"] += f["left"]
+                    f["row"]["dates"].append(_short(b["doc_date"]))
+                cands = [b]
+            elif not opts:
+                cands = [b for b in same_day if _left(b) > 0.01]
+                cands.sort(key=lambda b: (0 if b["note"] == _PAYABLE_CARRY_NOTE else 1, b["id"]))
+                if len(cands) > 1 and sum(1 for b in cands if _left(b) > remaining + 0.01) > 1:
+                    cands = []
         for b in cands:
             if remaining <= 0.01:
                 break
@@ -4089,14 +4242,18 @@ def _process_payable_image(event, group_id: str):
             doc_date = None
         _left = _left_from_memo(info.get("memo"))
         allocated, settled, settle_note = _payable_settle(
-            acct, pay_for, amount, left_after=_left, from_memo=bool(_memo_dates))
+            acct, pay_for, amount, left_after=_left, from_memo=bool(_memo_dates), pay_date=doc_date)
         print(f"[payable] ✅ บันทึกจ่าย {amount:,.2f} ตัดให้บิล {pay_for or '-'} "
               f"ref={ref or '-'} group={group_id}", flush=True)
         # 🔴 ตัดไม่ได้เพราะ 'เลือกไม่ได้' → ห้ามเงียบ ต้องถามว่าใบไหน (ไม่งั้นยอดลอยอยู่เฉยๆ
         #    แล้วรายงานจะดูไม่ออกว่าบิลไหนยังค้าง — เคสจริง 01/11 กับ 08/11/26)
         if allocated <= 0.01:
+            _combo = _payable_combo_options(acct, pay_for, amount, left_after=_left,
+                                            from_memo=bool(_memo_dates), pay_date=doc_date)
             _amb = _payable_ambiguous_bills(acct, pay_for, amount)
-            if _amb:
+            if _combo:
+                notify(_payable_combo_question(amount, _combo), force=True)
+            elif _amb:
                 _opts = "\n".join(
                     f"   {chr(9312+i)} {float(b['amount']):,.2f}  (ค้าง {float(b['amount'])-float(b['paid']):,.2f})"
                     for i, b in enumerate(_amb[:6]))
@@ -4438,7 +4595,11 @@ def handle_payable_text(event, text: str, group_id: str) -> bool:
         if val <= 0:
             return False
         # จ่ายมือ: ตัดยอดเข้าบิลเหมือนสลิป (settle) แล้วบันทึก + เด้งสรุป (เหมือน flow สลิปจ่าย)
-        allocated, settled, settle_note = _payable_settle(acct, doc_date, val)
+        allocated, settled, settle_note = _payable_settle(acct, doc_date, val, pay_date=doc_date)
+        if allocated <= 0.01:
+            _combo = _payable_combo_options(acct, doc_date, val, pay_date=doc_date)
+            if _combo:
+                _payable_send(event, group_id, out, _payable_combo_question(val, _combo))
         save_payable_payment(acct, val, sender="พิมพ์", ref_number=None, slip_dt=None,
                              doc_date=doc_date, allocated=allocated, settle_note=settle_note)
         _payable_push_summary(event, group_id, acct, cleanup=True)
@@ -4752,8 +4913,9 @@ def _payable_unlink(conn, group_id: str, table: str, row) -> float:
         note = None
     if amt <= 0.01:
         return 0.0
+    _note_col = "" if table == "payable_payments" else ", settle_note"
     rows = conn.execute(
-        f"SELECT id, doc_date, COALESCE({col},0) v FROM {other} WHERE group_id=? AND COALESCE({col},0)>0.01 "
+        f"SELECT id, doc_date, COALESCE({col},0) v{_note_col} FROM {other} WHERE group_id=? AND COALESCE({col},0)>0.01 "
         "ORDER BY id DESC", (group_id,)).fetchall()
     # เรียงใบที่วัน (d/m) ตรงกับ settle_note ขึ้นก่อน — น่าจะเป็นคู่จริงของก้อนนี้
     days = {s.strip() for s in (note or "").split(",") if s.strip()}
@@ -4769,7 +4931,16 @@ def _payable_unlink(conn, group_id: str, table: str, row) -> float:
     #      เลยไปคืนจาก 13,102 ก่อน 3,102 แล้วค่อยเอาจาก 16,320 อีก 6,898
     #      ยอดรวมยังถูก แต่ 'ใบไหนจ่ายเท่าไร' สลับมั่วทั้งสองใบ = พังสิ่งที่กำลังจะซ่อมพอดี
     #    ⚠️ ลำดับ: ยอดตรงเป๊ะ → วันตรงกับ settle_note → ใบที่รับได้ครบก้อน → ใหม่สุด (rows เรียง id DESC)
+    # บิลใบเดียวที่จ่ายหลายก้อน (_payable_settle ข้อ 2b): ชุดก้อนที่ settle_note ชี้มาวันบิลนี้และรวมได้เท่า paid พอดี
+    #    ไม่งั้นข้อ 'รับได้ครบก้อน' จะไปดึงคืนจากเงินก้อนใหญ่ของบิลอื่น
+    partners = set()
+    if table == "payable_bills":
+        tagged = [(r["id"], r["doc_date"], r["v"]) for r in rows
+                  if _dm(row["doc_date"]) in (r["settle_note"] or "").split(",")]
+        if not any(abs(float(t[2]) - amt) < 0.01 for t in tagged):
+            partners = {t[0] for t in (_exact_combo(tagged, amt) or [])}
     ordered = sorted(rows, key=lambda r: (
+        0 if r["id"] in partners else 1,
         0 if abs(float(r["v"]) - amt) < 0.01 else 1,
         0 if _dm(r["doc_date"]) in days else 1,
         0 if float(r["v"]) >= amt - 0.01 else 1))
@@ -8769,7 +8940,7 @@ def _mcp_payable_bill(p):
 def _mcp_payable_payment(p):
     g = _mcp_payable_group(p["account"])
     fors = p.get("for") or None
-    allocated, _settled, note = _payable_settle(g, fors, p["amount"], from_memo=bool(fors))
+    allocated, _settled, note = _payable_settle(g, fors, p["amount"], from_memo=bool(fors), pay_date=p["date"])
     save_payable_payment(g, p["amount"], sender=_MCP_BY, doc_date=p["date"],
                          allocated=allocated, settle_note=note)
     tie = (f"ตัดบิล {note} ({allocated:,.2f})" if allocated > 0.01

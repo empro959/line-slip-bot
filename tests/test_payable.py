@@ -3959,18 +3959,8 @@ class TestLedgerPromptHardened(unittest.TestCase):
         self.assertIn("ห้ามเดา", self._prompt())
 
 
-class TestDateGuardMessageTellsWhatIsFine(PayableTestCase):
-    """ข้อความ 'วันที่เพี้ยน' ต้องบอกด้วยว่า 'อะไรไม่กระทบ'
-
-    เคสจริง 16 ก.ย. 26 00:17: สลิป 2 ใบ (3,615 · 8,231) จ่ายดวงใจ · วันบนสลิป '16 ก.ย. 69'
-    ถูกอ่านเป็น 16/07/26 (ก.ย.→ก.ค. อีกรอบ แม้พรอมป์ตมีตารางเดือนแล้ว) · ตัวจับขัดแย้งทำงานถูก
-    ทิ้งวันที่ผิดแล้วลง 16/09 · **การตัดยอดเข้าบิล 14/09 และ 15/09 ถูกต้องทั้งคู่**
-
-    แต่เจ้าของอ่านข้อความแล้วงง: *"ไม่เข้าใจ บอกว่าอ่านไม่ได้แต่ตัดยอดถูก"*
-    เพราะข้อความเดิมพูดแค่ 'บอทอ่านเดือนเพี้ยน' ไม่ได้บอกว่าเพี้ยนแค่ช่องวันที่
-    ส่วนยอดเงิน/บิลที่ตัดมาจาก 'บันทึกช่วยจำ' คนละช่องกันเลย
-
-    ⚖️ เครื่องมือที่ทำไว้กันพลาด ห้ามทำให้คนอ่านกังวลเกินเหตุเสียเอง"""
+class _PayableSlipHarness(PayableTestCase):
+    """ยิงสลิปเข้าเส้นจริง (_process_payable_image) โดยแทนแค่ตัวอ่านรูปกับตัวส่ง LINE"""
 
     class _Ev:
         reply_token = "tok"
@@ -4005,6 +3995,20 @@ class TestDateGuardMessageTellsWhatIsFine(PayableTestCase):
             app._process_payable_image(self._Ev(), ACCT)
         return "\n".join(self.sent)
 
+
+class TestDateGuardMessageTellsWhatIsFine(_PayableSlipHarness):
+    """ข้อความ 'วันที่เพี้ยน' ต้องบอกด้วยว่า 'อะไรไม่กระทบ'
+
+    เคสจริง 16 ก.ย. 26 00:17: สลิป 2 ใบ (3,615 · 8,231) จ่ายดวงใจ · วันบนสลิป '16 ก.ย. 69'
+    ถูกอ่านเป็น 16/07/26 (ก.ย.→ก.ค. อีกรอบ แม้พรอมป์ตมีตารางเดือนแล้ว) · ตัวจับขัดแย้งทำงานถูก
+    ทิ้งวันที่ผิดแล้วลง 16/09 · **การตัดยอดเข้าบิล 14/09 และ 15/09 ถูกต้องทั้งคู่**
+
+    แต่เจ้าของอ่านข้อความแล้วงง: *"ไม่เข้าใจ บอกว่าอ่านไม่ได้แต่ตัดยอดถูก"*
+    เพราะข้อความเดิมพูดแค่ 'บอทอ่านเดือนเพี้ยน' ไม่ได้บอกว่าเพี้ยนแค่ช่องวันที่
+    ส่วนยอดเงิน/บิลที่ตัดมาจาก 'บันทึกช่วยจำ' คนละช่องกันเลย
+
+    ⚖️ เครื่องมือที่ทำไว้กันพลาด ห้ามทำให้คนอ่านกังวลเกินเหตุเสียเอง"""
+
     def _real_case(self):
         bill = _d(2)
         app.save_payable_bill(ACCT, 3615.0, doc_date=bill)
@@ -4037,6 +4041,40 @@ class TestDateGuardMessageTellsWhatIsFine(PayableTestCase):
     def test_ตัดยอดเข้าบิลตามโน้ตถูกใบเหมือนเดิม(self):
         bill, _ = self._real_case()
         self.assertEqual(self.paid_on(bill), 3615.0)
+
+
+class TestPayableCombineFromSlip(_PayableSlipHarness):
+    """เส้นสลิปจริง (_process_payable_image) — ผูกหลายก้อนได้ และถามเมื่อเลือกไม่ได้ (26/12/2026)"""
+
+    def _slip(self, day, amount, memo=None):
+        self.sent.clear()
+        return self._send({"doc_type": "payment", "amount": amount, "doc_date": day, "memo": memo,
+                           "receiver": "หจก. ดวงใจการสุรา xxx-x-x5342-x", "ref_number": uuid.uuid4().hex[:12]})
+
+    def test_สลิปสองใบผูกกับบิลใบเดียว(self):
+        d23, d24 = _d(3), _d(2)
+        for day, amt in ((d23, 6340.0), (d23, 8798.0), (d24, 26054.0)):
+            app.save_payable_bill(ACCT, amt, doc_date=day)
+        self.assertIn("เลือกเองไม่ได้", self._slip(d23, 6250.0, f"ไส้ ({_dm(d23)})"), "ก้อนแรกยังต้องถาม")
+
+        reply = self._slip(d24, 90.0)
+
+        self.assertNotIn("❓", reply, "ผูกได้แล้ว ไม่ต้องถาม")
+        self.assertTrue(all(abs(p["amount"] - p["allocated"]) < 0.01 for p in self.payments()))
+        self.assertAlmostEqual(app._payable_outstanding(ACCT), 34852.0, places=2)
+
+    def test_ตรงได้สองใบต้องถามพร้อมตัวเลือก(self):
+        a, b = _d(4), _d(3)
+        for day, amt in ((a, 6340.0), (a, 9000.0), (b, 6340.0)):
+            app.save_payable_bill(ACCT, amt, doc_date=day)
+        self._slip(b, 6250.0, f"ไส้ ({_dm(a)})")
+
+        reply = self._slip(_d(2), 90.0)
+
+        self.assertIn("ตรงกับบิลได้หลายแบบ", reply)
+        self.assertIn("①", reply); self.assertIn("②", reply)
+        self.assertTrue(all(p["allocated"] == 0 for p in self.payments()))
+        self.assertAlmostEqual(app._payable_outstanding(ACCT), 21680.0 - 6340.0, places=2)
 
 
 class TestSlipDatetimeSanity(unittest.TestCase):
@@ -5208,6 +5246,232 @@ class TestPayableMatchByNote(PayableTestCase):
 
         self.assertAlmostEqual(allocated, 2867.0, places=2)
         self.assertAlmostEqual(self._bills_by_amount()[2867.0]["paid"], 2867.0, places=2)
+
+
+class TestPayableCombinePayments(PayableTestCase):
+    """จ่ายบิลใบเดียวเป็นหลายก้อน → ผูกให้เองเมื่อ 'เงินลอย + ก้อนใหม่ = บิลใบเดียวพอดี' (เจ้าของตกลง 26/12/2026)
+
+    เคสจริง 23/12/26: วันนั้นมีบิล 6,340 กับ 8,798 · จ่าย 6,250 (23/12) ด่านกำกวมไม่ตัดให้ (ถูกแล้ว)
+      วันถัดมาจ่ายอีก 90 → รวม 6,340 พอดี แต่บอทไม่เคยเอาก้อนเก่ามารวมคิด
+      → การ์ดมีบรรทัด 💸 ลอยค้าง 2 บรรทัด ดูไม่ออกว่าบิลไหนจ่ายครบ
+    🔴 กติกาเดิมที่ห้ามถอย: เลือกได้มากกว่า 1 แบบ = ห้ามเดา · ยอดค้างรวมต้องไม่ขยับ"""
+
+    class _Event:
+        reply_token = "tok"
+
+    def setUp(self):
+        super().setUp()
+        self.replies = []
+        self._bak = (app.line_bot_api, app._payable_push_summary)
+        outer = self
+
+        class _Api:
+            def reply_message(_s, tok, msg):
+                outer.replies.append(getattr(msg, "text", str(msg)))
+        app.line_bot_api = _Api()
+        app._payable_push_summary = lambda *a, **k: None
+
+    def tearDown(self):
+        (app.line_bot_api, app._payable_push_summary) = self._bak
+        super().tearDown()
+
+    def _bill(self, day, amount):
+        return app.save_payable_bill(ACCT, amount, note="รูป", doc_date=day)
+
+    def _pay(self, day, amount, pay_for=None, **kw):
+        """ลงเงินจ่ายแบบเดียวกับเส้นสลิป แล้วเช็กทุกครั้งว่ายอดค้างรวมลดเท่าที่จ่ายพอดี"""
+        before = app._payable_outstanding(ACCT)
+        allocated, _settled, note = app._payable_settle(ACCT, pay_for, amount, pay_date=day, **kw)
+        app.save_payable_payment(ACCT, amount, doc_date=day, allocated=allocated, settle_note=note)
+        self.assertAlmostEqual(app._payable_outstanding(ACCT), before - amount, places=2,
+                               msg="🔴 ยอดค้างรวมต้องลดเท่าที่จ่าย ไม่ขาดไม่เกิน")
+        return allocated
+
+    def _paid(self):
+        return {(r["doc_date"], round(r["amount"], 2)): round(r["paid"], 2) for r in self.bills()}
+
+    def _alloc(self):
+        with app._db() as conn:
+            return [(round(r["amount"], 2), round(r["allocated"], 2), r["settle_note"]) for r in conn.execute(
+                "SELECT amount, COALESCE(allocated,0) allocated, settle_note FROM payable_payments "
+                "WHERE group_id=? ORDER BY id", (ACCT,)).fetchall()]
+
+    def _seed_real_case(self):
+        d23, d24 = _d(3), _d(2)
+        self._bill(d23, 6340.0); self._bill(d23, 8798.0); self._bill(d24, 26054.0)
+        self.assertAlmostEqual(self._pay(d23, 6250.0, d23, from_memo=True), 0.0, places=2,
+                               msg="ก้อนแรกลงได้ทั้งสองใบ ต้องยังไม่เดา (ด่าน 10/11/2026)")
+        return d23, d24
+
+    # ── เคสจริง ───────────────────────────────────────────────────────
+    def test_real_case_23_dec_links_both_payments(self):
+        d23, d24 = self._seed_real_case()
+
+        self._pay(d24, 90.0)                       # สลิปไม่มีโน้ต
+
+        self.assertEqual(self._paid(), {(d23, 6340.0): 6340.0, (d23, 8798.0): 0.0, (d24, 26054.0): 0.0})
+        dm = datetime.strptime(d23, "%Y-%m-%d").strftime("%d/%m")
+        self.assertEqual(self._alloc(), [(6250.0, 6250.0, dm), (90.0, 90.0, dm)],
+                         "ก้อนเก่าต้องถูกอัปเดตด้วย ไม่ใช่แค่ก้อนใหม่")
+        card = app.build_payable_ledger(ACCT)
+        self.assertNotIn("💸", card, "ต้องไม่เหลือบรรทัดเงินจ่ายลอย")
+        self.assertIn("6,340.00  ✅ จ่ายครบ", card)
+        self.assertIn("34,852.00", card)           # 8,798 + 26,054
+
+    def test_ai_transfer_date_does_not_cut_that_days_bill(self):
+        """AI ให้วันโอน (24) มาแทนวันบิล → ของเดิมข้อ (3) จะตัด 90 บาทใส่บิล 26,054 ผิดใบ"""
+        d23, d24 = self._seed_real_case()
+        self._pay(d24, 90.0, d24)
+        self.assertEqual(self._paid()[(d23, 6340.0)], 6340.0)
+        self.assertEqual(self._paid()[(d24, 26054.0)], 0.0)
+
+    def test_memo_date_of_the_bill_links(self):
+        d23, d24 = self._seed_real_case()
+        self._pay(d24, 90.0, d23, from_memo=True)
+        self.assertEqual(self._paid()[(d23, 6340.0)], 6340.0)
+
+    def test_typed_command_links_too(self):
+        d23, d24 = self._seed_real_case()
+        self.assertTrue(app.handle_payable_text(self._Event(), f"จ่าย {_dm(d24)} 90", ACCT))
+        self.assertEqual(self._paid()[(d23, 6340.0)], 6340.0)
+        self.assertEqual(self.replies, [], "ผูกได้แล้ว ไม่ต้องถาม")
+
+    def test_three_payments(self):
+        d = _d(5)
+        self._bill(d, 5000.0); self._bill(d, 7000.0)
+        self._pay(d, 1200.0, d); self._pay(_d(4), 1300.0, d); self._pay(_d(3), 2500.0)
+        self.assertEqual(self._paid(), {(d, 5000.0): 5000.0, (d, 7000.0): 0.0})
+
+    def test_satang(self):
+        d = _d(5)
+        self._bill(d, 100.30); self._bill(d, 900.0)
+        self._pay(d, 100.10, d); self._pay(_d(4), 0.20)
+        self.assertEqual(self._paid()[(d, 100.30)], 100.30)
+
+    # ── คนบอกมาแล้ว ต้องเชื่อคน ──────────────────────────────────────
+    def test_memo_other_day_is_respected(self):
+        """โน้ตคนเขียนว่าเป็นของบิลวันที่ 24 → ห้ามดึงไปรวมกับบิลวันที่ 23 แม้ยอดบังเอิญลงตัว"""
+        d23, d24 = self._seed_real_case()
+        self._pay(d24, 90.0, d24, from_memo=True)
+        self.assertEqual(self._paid(), {(d23, 6340.0): 0.0, (d23, 8798.0): 0.0, (d24, 26054.0): 90.0})
+
+    def test_memo_left_amount_means_not_fully_paid(self):
+        """โน้ต 'ค้าง N' = คนบอกว่ายังไม่ครบใบ → ห้ามสรุปว่าจ่ายครบ"""
+        d23, d24 = self._seed_real_case()
+        self._pay(d24, 90.0, d23, from_memo=True, left_after=500.0)
+        self.assertEqual(self._paid()[(d23, 6340.0)], 0.0)
+
+    def test_payment_before_the_bill_day_is_not_used(self):
+        d = _d(5)
+        self._bill(d, 7000.0); self._bill(d, 9000.0)
+        self._pay(d, 3000.0, d)                    # ลอย
+        self._bill(_d(1), 3500.0)                  # บิลมาทีหลังเงินก้อนนั้น 4 วัน
+        self._pay(_d(0), 500.0)
+        self.assertEqual(self._paid()[(_d(1), 3500.0)], 0.0)
+
+    # ── เลือกได้หลายแบบ = ต้องถาม ─────────────────────────────────────
+    def _assert_asks(self, day, amount):
+        before = self._paid()
+        total = app._payable_outstanding(ACCT)
+        self.assertTrue(app.handle_payable_text(self._Event(), f"จ่าย {_dm(day)} {amount:g}", ACCT))
+        self.assertEqual(self._paid(), before, "เลือกไม่ได้ ห้ามแตะบิลสักใบ")
+        self.assertTrue(all(a == 0 for _amt, a, _n in self._alloc()), "ห้ามแตะเงินก้อนเก่า")
+        self.assertAlmostEqual(app._payable_outstanding(ACCT), total - amount, places=2)
+        self.assertEqual(len(self.replies), 1, "ห้ามเงียบ ต้องถาม")
+        self.assertIn("เลือกเองไม่ได้", self.replies[0])
+        self.assertIn("ย้ายจ่าย", self.replies[0])
+        return self.replies[0]
+
+    def test_two_bills_same_amount_asks(self):
+        a, b = _d(4), _d(3)
+        self._bill(a, 6340.0); self._bill(a, 9000.0); self._bill(b, 6340.0)
+        self._pay(b, 6250.0, a)
+        msg = self._assert_asks(_d(2), 90.0)
+        self.assertIn("①", msg); self.assertIn("②", msg)
+
+    def test_two_sets_same_bill_asks(self):
+        d = _d(4)
+        self._bill(d, 1000.0); self._bill(d, 9000.0)
+        self._pay(d, 900.0, d); self._pay(d, 400.0, d); self._pay(d, 500.0, d)   # 900 หรือ 400+500
+        self._assert_asks(_d(2), 100.0)
+
+    def test_old_payment_already_fits_another_bill_asks(self):
+        """ก้อนเก่า 6,250 ตรงกับบิลอีกใบพอดีอยู่แล้ว (บิลส่งรูปมาทีหลังสลิป) → ไม่รู้ว่าเป็นของใบไหน"""
+        d = _d(4)
+        self._bill(d, 6340.0); self._bill(d, 8798.0)
+        self._pay(d, 6250.0, d)
+        self._bill(_d(5), 6250.0)
+        self._assert_asks(_d(2), 90.0)
+
+    def test_too_many_floating_payments_is_not_matched(self):
+        """เงินลอยเยอะ = โอกาส 'บังเอิญลงตัว' สูง → ไม่จับชุดให้"""
+        d = _d(5)
+        self._bill(d, 90000.0); self._bill(d, 80000.0)
+        n = app._COMBO_MAX_FLOATS + 1
+        for i in range(n):
+            self._pay(d, 1000.0 + i, d)
+        self._bill(d, 1010.0 + 500.0)
+        self._pay(_d(1), 510.0)
+        self.assertTrue(all(v == 0 for v in self._paid().values()))
+
+    # ── คำสั่งอื่นต้องใช้กติกาเดียวกัน ────────────────────────────────
+    def test_reconcile_uses_same_rule(self):
+        """'จัดยอดใหม่' ต้องได้คู่เดียวกับ settle — บิล 8,798 ลงก่อนเพื่อจับ FIFO ที่เดาใบแรก"""
+        d23, d24 = _d(3), _d(2)
+        self._bill(d23, 8798.0); self._bill(d23, 6340.0); self._bill(d24, 26054.0)
+        for day, amt in ((d23, 6250.0), (d24, 90.0)):          # ของค้างก่อนมีกติกานี้
+            app.save_payable_payment(ACCT, amt, doc_date=day)
+
+        before, after = app._payable_reconcile(ACCT)
+
+        self.assertAlmostEqual(before, after, places=2)
+        self.assertAlmostEqual(after, 34852.0, places=2)
+        self.assertEqual(self._paid(), {(d23, 8798.0): 0.0, (d24, 26054.0): 0.0})   # 6,340 ครบ → cleanup
+        self.assertTrue(all(amt == a for amt, a, _n in self._alloc()))
+
+    def test_reconcile_does_not_guess_ambiguous_day(self):
+        d = _d(3)
+        self._bill(d, 8798.0); self._bill(d, 6340.0)
+        app.save_payable_payment(ACCT, 3000.0, doc_date=d)
+        before, after = app._payable_reconcile(ACCT)
+        self.assertAlmostEqual(before, after, places=2)
+        self.assertEqual(set(self._paid().values()), {0.0})
+
+    def test_delete_combined_bill_gives_back_the_right_payments(self):
+        """ลบบิลที่จ่ายหลายก้อน ต้องคืนจาก 6,250 + 90 ไม่ใช่ดึงจากเงินก้อนใหญ่ของบิลอื่น"""
+        d23, d24 = self._seed_real_case()
+        self._pay(d24, 90.0)
+        self._pay(_d(1), 8798.0, d23)
+
+        app.handle_payable_text(self._Event(), f"ลบบิล {_dm(d23)} 6340", ACCT)
+
+        self.assertEqual([(a, b) for a, b, _n in self._alloc()], [(6250.0, 0.0), (90.0, 0.0), (8798.0, 8798.0)])
+        self.assertEqual(self._paid(), {(d23, 8798.0): 8798.0, (d24, 26054.0): 0.0})
+
+    def test_delete_one_payment_restores_only_its_part(self):
+        d23, d24 = self._seed_real_case()
+        self._pay(d24, 90.0)
+        before = app._payable_outstanding(ACCT)
+        app.handle_payable_text(self._Event(), f"ลบจ่าย {_dm(d24)} 90", ACCT)
+        self.assertEqual(self._paid()[(d23, 6340.0)], 6250.0)
+        self.assertAlmostEqual(app._payable_outstanding(ACCT), before + 90.0, places=2)
+
+    def test_concurrent_change_rolls_back_whole_set(self):
+        """สลิปสองใบเข้าพร้อมกันหยิบเงินลอยก้อนเดียวกัน → ถอยทั้งชุด ห้ามนับเงินซ้ำ"""
+        d23, d24 = self._seed_real_case()
+        orig = app._payable_float_combos
+
+        def stale(*a, **k):
+            match, opts = orig(*a, **k)
+            match["floats"][0]["allocated"] = 1.0        # ค่าที่อ่านมาไม่ตรงกับในฐานแล้ว
+            return match, opts
+        app._payable_float_combos = stale
+        try:
+            self._pay(d24, 90.0)
+        finally:
+            app._payable_float_combos = orig
+        self.assertTrue(all(v == 0 for v in self._paid().values()))
+        self.assertTrue(all(a == 0 for _amt, a, _n in self._alloc()))
 
 
 class TestPayableCarryDedup(PayableTestCase):
