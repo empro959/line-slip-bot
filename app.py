@@ -24,6 +24,10 @@ from linebot.models import (
 from google import genai
 from google.genai import types
 
+import booking_customer
+import booking_sync
+import booking_tables
+
 app = Flask(__name__)
 
 LINE_TOKEN        = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN")
@@ -701,7 +705,7 @@ def init_db():
         """)
         # migration: เพิ่มคอลัมน์ใหม่ให้ตาราง reservations ที่สร้างไว้ก่อนแล้ว
         # notify_group_id=กลุ่มที่ส่งการ์ด, reminded_at=เวลาเตือนซ้ำล่าสุด, resv_date=วันที่จริงของการจอง (YYYY-MM-DD)
-        for _col in ("notify_group_id TEXT", "reminded_at TEXT", "resv_date TEXT"):
+        for _col in ("notify_group_id TEXT", "reminded_at TEXT", "resv_date TEXT", *booking_sync.COLUMNS):
             if USE_PG:
                 conn.execute(f"ALTER TABLE reservations ADD COLUMN IF NOT EXISTS {_col}")
             else:
@@ -709,6 +713,8 @@ def init_db():
                     conn.execute(f"ALTER TABLE reservations ADD COLUMN {_col}")
                 except Exception:
                     pass
+        # ลิงก์ฟอร์มจองที่แจกในแชทลูกค้า (รหัสสุ่ม ↔ แชท) ไว้ส่งผลยืนยันกลับ
+        conn.execute(booking_customer.TABLE_SQL.format(real=_REAL))
         # migration: allocated = ยอดของสลิปจ่ายที่ถูก 'ตัด' เข้ากับบรรทัดบิล/ค้างโดยตรง (กันนับซ้ำ — ส่วนที่เหลือถึงลดยอดรวม)
         #            settle_note = วันที่ของบรรทัดค้างที่สลิปนี้ไปตัด (ไว้โชว์ในรายงานว่า 'จ่ายตัดของวันไหน' กันจับผิดเงียบ)
         for _pcol in (f"allocated {_REAL} DEFAULT 0", "settle_note TEXT"):
@@ -5790,7 +5796,7 @@ def _table_from_text(text: str):
     เคสจริง 23/08/26: พนักงานพิมพ์โซนมาแล้วแต่บอทยังถาม 'นั่งโซนไหนครับ?'
     คำสั่งใน prompt มีอยู่แล้ว แต่ AI ไม่ได้ทำทุกครั้ง — เรื่องที่กติกาตายตัวอยู่แล้ว
     ไม่ควรฝากไว้กับความแน่นอนของ AI"""
-    m = _TABLE_CODE.search(text or "")
+    m = _TABLE_CODE.search(text or "") or _TABLE_CODE.search(booking_tables.latin_zones(text or ""))
     if not m:
         return None
     nums = re.sub(r"\s+", "", m.group(2))
@@ -6139,6 +6145,8 @@ def _resv_detail_lines(r: dict) -> str:
     if dt:   parts.append(f"🕗 เวลา: {dt}")
     if zone: parts.append(f"🪑 โซน: {zone}")
     if note: parts.append(f"📝 หมายเหตุ: {note}")
+    if r.get("pre_n"): parts.append(f"🍽️ สั่งเมนูล่วงหน้า {r['pre_n']} รายการ (ดูใน POS)")
+    if r.get("phone"): parts.append(f"📞 โทร: {r['phone']}")
     return "\n".join(parts) if parts else "(ไม่มีรายละเอียดเพิ่มเติม)"
 
 
@@ -6179,17 +6187,15 @@ def save_reservation(origin_group_id: str, requested_by: str, info: dict, raw_te
         rid = conn.insert_returning_id(
             "INSERT INTO reservations "
             "(origin_group_id, requested_by, customer, people, resv_datetime, table_no, note, raw_text, "
-            "status, created_at, notify_group_id, reminded_at, resv_date) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "status, created_at, notify_group_id, reminded_at, resv_date, phone) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (origin_group_id, requested_by, info.get("customer"), info.get("people"),
-             info.get("datetime"), info.get("table"), info.get("note"), raw_text,
-             "PENDING", created_at, notify_group_id, created_at, resv_date)
+             info.get("datetime"), booking_tables.tidy_place(info.get("table")), info.get("note"), raw_text,
+             "PENDING", created_at, notify_group_id, created_at, resv_date,
+             info.get("phone") or booking_tables.find_phone(raw_text) or None)
         )
         conn.commit()
         return rid
-
-
-_TBL_CODE_PAIR = re.compile(r"([A-Za-z])\s*(\d{1,2})")
 
 
 def _cmd_key(text: str) -> str:
@@ -6230,23 +6236,8 @@ def _resv_table_key(s) -> str:
     'โซน A9 โต๊ะ A10'  → 'A10,A9'
     'โซน A โต๊ะ 9-10'  → 'A10,A9'   ← ชุดเดียวกัน (เลขลอยๆ ยืมตัวอักษรจาก 'โซน X')
     """
-    t = str(s or "")
-    if not t.strip():
-        return ""
-    zm = re.search(r"โซน\s*([A-Za-z])", t)
-    zone = (zm.group(1) if zm else "").upper()
-    pairs = list(_TBL_CODE_PAIR.finditer(t))
-    codes = {f"{m.group(1).upper()}{int(m.group(2))}" for m in pairs}
-    # ไม่มีคำว่า 'โซน' แต่มีรหัสโต๊ะนำหน้า → เลขที่ตามมายืมตัวอักษรจากรหัสตัวแรก
-    # 🪤 เคสจริง 22 พ.ย. 69 #118 'A11,12,7,8' → ของเดิมได้ '12,7,8,A11'
-    #    เลข 12/7/8 ไม่ได้รับตัว A → ใครจอง 'A12' วันเดียวกันก็ไม่ชนกัน ทั้งที่โต๊ะเดียวกัน
-    if not zone and pairs:
-        zone = pairs[0].group(1).upper()
-    for n in re.findall(r"\d{1,2}", _TBL_CODE_PAIR.sub(" ", t)):   # เลขที่ไม่ได้ติดตัวอักษร
-        codes.add(f"{zone}{int(n)}" if zone else str(int(n)))
-    if not codes:                       # ไม่มีเลขเลย ('โซน A') → เทียบด้วยข้อความที่ถอดคำนำหน้าแล้ว
-        return re.sub(r"โซน|โต๊ะ|\s+", "", t).lower()
-    return ",".join(sorted(codes))
+    # ช่วงโต๊ะนับทุกตัว: 'A1-A4' → A1 A2 A3 A4 (เจ้าของยืนยัน 29 ธ.ค. 69) · กติกาอยู่ที่ booking_tables.py
+    return booking_tables.table_key(s)
 
 
 def _resv_table_codes(s) -> set:
@@ -6533,6 +6524,7 @@ def handle_reservation_text(event, text: str, group_id: str):
         print(f"[resv] กลุ่มไม่อยู่ใน RESV_GROUPS และไม่ใช่จองล่วงหน้า → ข้าม", flush=True)
         return False
 
+    info["phone"] = booking_tables.find_phone(eff_text) or None
     requested_by = get_display_name(event.source)
     # จองให้ตัวเอง: ไม่มีชื่อลูกค้า แต่ใช้สรรพนามแทนตัว (กู/ผม/ฉัน/เรา/หนู) → ใช้ชื่อคนแจ้งจองเป็นชื่อลูกค้า
     if not info.get("customer") and any(w in eff_text for w in ("กู", "ผม", "ฉัน", "เรา", "หนู", "ข้า", "ชั้น", "ตัวเอง")):
@@ -6685,6 +6677,7 @@ def _resv_broadcast_info(resv_id: int, head: str, detail: str, skip_group: str =
     หมายเหตุ: เรียกเฉพาะ 'จองล่วงหน้า' เท่านั้น (จองวันนี้ไม่ broadcast) — เช็คที่ call site"""
     if not RESV_INFO_GROUPS:
         return
+    detail = re.sub(r"\n?📞 โทร: \d+", "", detail)   # กลุ่มที่แค่รับรู้ (บาร์น้ำ/ซาวด์) ไม่ต้องเห็นเบอร์ลูกค้า
     msg = TextSendMessage(text=f"{head} #{resv_id}\n─────────────────\n{detail}")
     for g in RESV_INFO_GROUPS:
         if g == skip_group or _group_left(g) or g in IGNORE_GROUPS:
@@ -6761,6 +6754,8 @@ def _resv_remind_due(r: dict, now, interval_min: int) -> bool:
     ⏰ ตื๊อทุกจองที่ยัง PENDING (ทั้งจองวันนี้และจองล่วงหน้า) — ตื๊อ 'ตั้งแต่ตอนรับจอง'
     ทุก interval_min นาที ภายใน RESV_NAG_MAX_HOURS ชม.แรกนับจากตอนสร้าง (กันตื๊อไม่จบ/ข้ามวัน)
     → จองล่วงหน้าจึงถูกคอนเฟิร์มตั้งแต่รับจอง แล้วยังโผล่ในสรุปรอบเช้าวันงานอีกครั้ง"""
+    if r.get("origin_group_id") == "pos":
+        return False      # จองจากฟอร์ม/POS: แคชเชียร์เห็นและยืนยันใน POS ไม่ตื๊อในกลุ่ม (กินโควตาข้อความ)
     notify = r.get("notify_group_id")
     if not notify or notify in IGNORE_GROUPS or _group_left(notify):
         return False
@@ -6843,6 +6838,103 @@ def _pos_payables_push_loop():
         time.sleep(600)
 
 
+# ── จองโต๊ะออนไลน์ (29 ธ.ค. 69): ลิงก์ฟอร์มในแชท · เชื่อมจองกับ POS · แจ้งผลลูกค้า ─────────────
+# ทั้งหมดปิดอยู่จนกว่าจะตั้ง env: BOOK_FORM_URL (ลิงก์ฟอร์ม) · BOOK_SYNC=1 (เชื่อม POS · ใช้ POS_WRITE_DATABASE_URL เดิม)
+#   Messenger: FB_PAGE_TOKEN · FB_APP_SECRET · FB_VERIFY_TOKEN · FB_TESTERS (ช่วงทดลอง) · FB_FAQ_TEXT (ข้อความปุ่มที่ Meta ตอบเอง)
+BOOK_FORM_URL = os.environ.get("BOOK_FORM_URL", "").strip().rstrip("/")
+BOOK_SYNC     = os.environ.get("BOOK_SYNC", "").strip() == "1"
+BOOK_SYNC_SEC = int(os.environ.get("BOOK_SYNC_SEC", "60"))
+FB_PAGE_TOKEN = os.environ.get("FB_PAGE_TOKEN", "").strip()
+FB_APP_SECRET = os.environ.get("FB_APP_SECRET", "").strip()
+FB_VERIFY_TOKEN = os.environ.get("FB_VERIFY_TOKEN", "").strip()
+FB_GRAPH = os.environ.get("FB_GRAPH", "https://graph.facebook.com/v23.0").rstrip("/")
+
+
+def _fb_send(psid: str, text: str):
+    r = requests.post(f"{FB_GRAPH}/me/messages", timeout=15,
+                      headers={"Authorization": f"Bearer {FB_PAGE_TOKEN}"},
+                      json={"recipient": {"id": psid}, "messaging_type": "RESPONSE",
+                            "message": {"text": text, "metadata": "syp4-book"}})
+    if r.status_code != 200:
+        raise RuntimeError(f"Messenger HTTP {r.status_code}: {r.text[:150]}")
+
+
+_booking_chat = booking_customer.BookingChat(
+    db=_db, form_url=BOOK_FORM_URL, send_line=lambda uid, text: _push(uid, TextSendMessage(text=text)),
+    send_fb=_fb_send if FB_PAGE_TOKEN else None, shop_phone=os.environ.get("SHOP_PHONE", "").strip(),
+    fb_skip=[x.strip() for x in os.environ.get("FB_FAQ_TEXT", "จองโต๊ะ").split(",")],
+    fb_testers=[x.strip() for x in os.environ.get("FB_TESTERS", "").split(",") if x.strip()])
+
+
+def _pos_book_call(fn: str, args: list) -> dict:
+    """เรียกฟังก์ชันจองใน POS ด้วย role mcp_writer (เรียกได้แค่ฟังก์ชันที่อนุญาต อ่านตารางตรงไม่ได้)"""
+    if fn not in ("bot_booking_put", "bot_bookings_pull"):
+        raise ValueError(fn)
+    import psycopg2 as _pg
+    c = _pg.connect(os.environ.get("POS_WRITE_DATABASE_URL", "").strip(), connect_timeout=10,
+                    options="-c statement_timeout=15000")
+    try:
+        with c.cursor() as cur:
+            cur.execute(f"SELECT public.{fn}({'%s::jsonb' if fn == 'bot_booking_put' else '%s, %s'})", tuple(args))
+            out = cur.fetchone()[0]
+        c.commit()
+        return out if isinstance(out, dict) else json.loads(out)
+    finally:
+        c.close()
+
+
+_booking_sync = booking_sync.BookingSync(
+    db=_db, tz=TZ, pos_call=_pos_book_call, get_meta=_get_meta, set_meta=_set_meta,
+    dest_group=lambda adv: BAR_GROUP_ID if adv else STAFF_GROUP_ID, tell_customer=_booking_chat.tell,
+    log=lambda m: print(m, flush=True))
+
+
+_book_last = {"at": None, "res": {}}
+
+
+def _book_health_text() -> str:
+    """เจ้าของพิมพ์ 'เช็คระบบจอง' → บอกว่าส่วนไหนพร้อม ส่วนไหนยังไม่ได้ตั้ง (ไม่โชว์รหัสใดๆ)"""
+    out = ["🔎 ระบบจองออนไลน์", f"{'✅' if BOOK_FORM_URL else '⚪'} ลิงก์ฟอร์มในแชท LINE: "
+           + (BOOK_FORM_URL or "ยังไม่ได้ตั้ง BOOK_FORM_URL")]
+    if not BOOK_SYNC:
+        out.append("⚪ เชื่อม POS: ยังไม่ได้ตั้ง BOOK_SYNC=1")
+    else:
+        try:
+            _pos_book_call("bot_bookings_pull", [int(_get_meta("book_sync_rev") or 0), _get_meta("book_sync_sig") or ""])
+            out.append("✅ เชื่อม POS: ต่อได้")
+        except Exception as e:
+            out.append(f"❌ เชื่อม POS ไม่ได้: {str(e)[:80]}")
+        bad = [k for k, v in _book_last["res"].items() if str(v).startswith("error")]
+        out.append(f"   รอบล่าสุด: {_book_last['at'] or 'ยังไม่ครบรอบแรก'}" + (f" ⚠️ {', '.join(bad)} ไม่สำเร็จ" if bad else ""))
+    miss = [n for n, v in (("FB_PAGE_TOKEN", FB_PAGE_TOKEN), ("FB_APP_SECRET", FB_APP_SECRET),
+                           ("FB_VERIFY_TOKEN", FB_VERIFY_TOKEN)) if not v]
+    if miss:
+        out.append("⚪ Facebook: ยังไม่ได้ตั้ง " + ", ".join(miss))
+    else:
+        try:
+            r = requests.get(f"{FB_GRAPH}/me", params={"fields": "name"}, timeout=10,
+                             headers={"Authorization": f"Bearer {FB_PAGE_TOKEN}"})
+            out.append(f"✅ Facebook: เพจ {r.json().get('name', '?')}" if r.status_code == 200
+                       else f"❌ Facebook: Meta ไม่รับรหัสเพจ (HTTP {r.status_code})")
+        except Exception as e:
+            out.append(f"❌ Facebook ต่อไม่ได้: {type(e).__name__}")
+        if _booking_chat.fb_testers:
+            out.append(f"   โหมดทดลอง: ตอบเฉพาะทีมร้าน {len(_booking_chat.fb_testers)} คน")
+    return "\n".join(out)
+
+
+def _booking_sync_loop():
+    if not (BOOK_SYNC and os.environ.get("POS_WRITE_DATABASE_URL", "").strip()):
+        return
+    while True:
+        time.sleep(1800 if _in_deep_quiet() else BOOK_SYNC_SEC)
+        r = _booking_sync.run_once()
+        _book_last.update(at=datetime.now(TZ).strftime("%d/%m %H:%M:%S"), res=r)
+        if any(r.values()):
+            print(f"[book-sync] {r}", flush=True)
+
+
+threading.Thread(target=_booking_sync_loop, daemon=True).start()       # จองโต๊ะ: บอท ↔ POS
 threading.Thread(target=_reservation_reminder_loop, daemon=True).start()
 threading.Thread(target=_pos_payables_push_loop, daemon=True).start()   # ยอดเจ้าหนี้ → หน้าสรุป Easy POS ใน POS ร้าน
 threading.Thread(target=_dining_scheduler_loop, daemon=True).start()   # คิวจับคู่บิล-สลิป (1 thread แทน Timer ต่อใบ)
@@ -7067,6 +7159,39 @@ def maybe_send_inbound_canary():
     print(f"[canary] done {today} ({ok}/{len(WEBHOOK_FORWARD_URLS)} ปลายทาง)", flush=True)
 
 
+@app.route("/fb/webhook", methods=["GET"])
+def fb_webhook_verify():
+    """Meta ยืนยันที่อยู่ webhook ตอนตั้งค่าครั้งแรก"""
+    if (FB_VERIFY_TOKEN and request.args.get("hub.mode") == "subscribe"
+            and hmac.compare_digest(request.args.get("hub.verify_token", "").encode(), FB_VERIFY_TOKEN.encode())):
+        return request.args.get("hub.challenge", ""), 200, {"Content-Type": "text/plain"}
+    abort(403)
+
+
+@app.route("/fb/webhook", methods=["POST"])
+def fb_webhook():
+    """ข้อความเพจ Facebook → ตอบเฉพาะเรื่องจองโต๊ะ · ตรวจลายเซ็นก่อนเสมอ"""
+    if not (FB_PAGE_TOKEN and FB_APP_SECRET):
+        abort(404)
+    body = request.get_data()
+    if not booking_customer.fb_signature_ok(FB_APP_SECRET, body, request.headers.get("X-Hub-Signature-256", "")):
+        abort(403)
+    data = request.get_json(silent=True) or {}
+
+    def _work():
+        for en in data.get("entry") or []:
+            for ev in en.get("messaging") or []:
+                try:
+                    mid = (ev.get("message") or {}).get("mid")
+                    if mid and not _msg_once(mid, "fb"):
+                        continue             # Meta ส่งซ้ำเมื่อเราตอบช้า
+                    print(f"[fb] {_booking_chat.fb_event(ev)}", flush=True)
+                except Exception as e:
+                    print(f"[fb] ตอบไม่ได้: {str(e)[:150]}", flush=True)
+    threading.Thread(target=_work, daemon=True).start()   # Meta ต้องได้ 200 เร็ว
+    return "OK"
+
+
 @app.route("/callback", methods=["POST"])
 def callback():
     signature = request.headers["X-Line-Signature"]
@@ -7209,6 +7334,22 @@ _gemini_out_alerted = False  # เตือนเจ้าของ 'เคร�
 DM_ALLOW_USERS = {u.strip() for u in os.environ.get("DM_ALLOW_USERS", "").replace("\n", ",").split(",") if u.strip()}
 
 
+def _customer_booking_reply(event, uid) -> bool:
+    """ลูกค้าทักแชทส่วนตัวว่า 'จองโต๊ะ' (ปุ่มเมนู) → ตอบลิงก์ฟอร์ม · ไม่ตั้ง BOOK_FORM_URL = เงียบเหมือนเดิม"""
+    try:
+        text = getattr(getattr(event, "message", None), "text", None)
+        if not text or not uid:
+            return False
+        out = _booking_chat.line_reply(uid, text)
+        if not out:
+            return False
+        line_bot_api.reply_message(event.reply_token, TextSendMessage(text=out))
+        return True
+    except Exception as e:
+        print(f"[book-chat] ตอบลิงก์จองไม่ได้: {str(e)[:120]}", flush=True)
+        return False
+
+
 def _is_customer_dm(event) -> bool:
     """แชทส่วนตัวจากคนที่ไม่ใช่แอดมิน/ไม่อยู่ใน DM_ALLOW_USERS — กลุ่ม/ห้องไม่เกี่ยว"""
     src = getattr(event, "source", None)
@@ -7217,6 +7358,8 @@ def _is_customer_dm(event) -> bool:
     uid = getattr(src, "user_id", "") or ""
     if uid in ADMIN_USER_IDS or uid in DM_ALLOW_USERS:
         return False
+    if _customer_booking_reply(event, uid):
+        return True          # ตอบเรื่องจองไปแล้ว ส่วนอื่นของบอทยังไม่ยุ่งกับลูกค้า
     print(f"[dm-guard] เมิน DM จากผู้ใช้ที่ไม่ได้อนุญาต uid=…{uid[-6:]} "
           f"type={getattr(getattr(event, 'message', None), 'type', None) or getattr(event, 'type', '?')}", flush=True)
     return True
@@ -8226,6 +8369,9 @@ def handle_text(event):
         print(f"[skip] ข้อความนี้ประมวลผลแล้ว (message_id ซ้ำ) group={group_id}", flush=True)
         return
     _clear_group_left(group_id)   # มีข้อความเข้ามา = บอทยังอยู่ในกลุ่ม → ปลดมาร์ค left ถ้าเคยติด (self-heal)
+    if _cmd in ("เช็คระบบจอง", "เช็กระบบจอง") and getattr(event.source, "user_id", "") in ADMIN_USER_IDS:
+        line_bot_api.reply_message(event.reply_token, TextSendMessage(text=_book_health_text()))
+        return
     # เมนูคำสั่ง
     if _cmd in ("help", "คำสั่ง", "ช่วยเหลือ", "เมนู", "menu", "คำสั่งบอท"):
         line_bot_api.reply_message(event.reply_token, TextSendMessage(text=build_help(group_id)))
@@ -8793,7 +8939,7 @@ def api_slip_daily():
 _MIGRATE_TABLES = ["meta", "groups", "slips", "reservations",
                    "payable_bills", "payable_payments",
                    "dining_bills", "dining_pairs", "image_misses",
-                   "recon_pending", "mcp_oauth_client", "mcp_oauth_grant", "mcp_change"]
+                   "recon_pending", "mcp_oauth_client", "mcp_oauth_grant", "mcp_change", "booking_links"]
 
 
 def _db_all_tables() -> list:
