@@ -6879,9 +6879,11 @@ def _fb_webhook_setup() -> str:
     say = lambda r: str((r.json().get("error") or {}).get("message") or r.status_code)[:180]
     try:
         r = requests.get(f"{FB_GRAPH}/me", params={"fields": "name"}, headers=h, timeout=15)
+        if r.status_code != 200:     # ไม่มีสิทธิ์อ่านชื่อเพจ (pages_read_engagement) ไม่เกี่ยวกับการส่งข้อความ → ใช้เลขเพจแทน
+            r = requests.get(f"{FB_GRAPH}/me", params={"fields": "id"}, headers=h, timeout=15)
         if r.status_code != 200:
             return f"❌ รหัสเพจใช้ไม่ได้: {say(r)}"
-        out = [f"✅ เพจ: {r.json().get('name', '?')}"]
+        out = [f"✅ เพจ: {r.json().get('name') or 'เลข ' + str(r.json().get('id', '?'))}"]
         r = requests.get(f"{FB_GRAPH}/app", headers=h, timeout=15)
         if r.status_code != 200:
             return "\n".join(out + [f"❌ หาแอปไม่เจอ: {say(r)}"])
