@@ -441,10 +441,10 @@ class Claim(Chat):
         see = lambda: self.c.link_state(self.KEY)["fb"]
         with mock.patch.multiple(app, FB_PAGE_TOKEN="t", FB_APP_SECRET="s", FB_VERIFY_TOKEN="v"), \
                 mock.patch.object(app.requests, "post", rq("post")), mock.patch.object(app.requests, "delete", rq("delete")), \
-                mock.patch.object(app.requests, "get", lambda url, **k: NS(status_code=200, json=lambda: {"id": "77", "name": "ไส้ย่าง"})):
+                mock.patch.object(app.requests, "get", lambda url, **k: NS(status_code=200, json=lambda: {"data": {"is_valid": True, "type": "PAGE", "profile_id": "77", "scopes": ["pages_messaging", "pages_manage_metadata"], "expires_at": 0}})):
             out = app._fb_setup()
             self.assertEqual(out.count("✅"), 4)
-            self.assertIn("เพจ: ไส้ย่าง", out)
+            self.assertIn("เลขเพจ 77", out)
             sub = calls[0][2]
             self.assertEqual((sub["object"], sub["verify_token"]), ("page", "v"))
             self.assertTrue(sub["callback_url"].startswith("https://") and sub["callback_url"].endswith("/fb/webhook"))

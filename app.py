@@ -6848,6 +6848,7 @@ BOOK_SYNC_SEC = int(os.environ.get("BOOK_SYNC_SEC", "60"))
 FB_PAGE_TOKEN = os.environ.get("FB_PAGE_TOKEN", "").strip()
 FB_APP_SECRET = os.environ.get("FB_APP_SECRET", "").strip()
 FB_VERIFY_TOKEN = os.environ.get("FB_VERIFY_TOKEN", "").strip()
+FB_APP_ID = os.environ.get("FB_APP_ID", "1509136978073060").strip()      # แอป Saiyang Booking (เลขแอปไม่ใช่ความลับ)
 FB_GRAPH = os.environ.get("FB_GRAPH", "https://graph.facebook.com/v23.0").rstrip("/")
 
 
@@ -6878,18 +6879,19 @@ def _fb_webhook_setup() -> str:
     h = {"Authorization": f"Bearer {FB_PAGE_TOKEN}"}
     say = lambda r: str((r.json().get("error") or {}).get("message") or r.status_code)[:180]
     try:
-        r = requests.get(f"{FB_GRAPH}/me", params={"fields": "name"}, headers=h, timeout=15)
-        if r.status_code != 200:     # ไม่มีสิทธิ์อ่านชื่อเพจ (pages_read_engagement) ไม่เกี่ยวกับการส่งข้อความ → ใช้เลขเพจแทน
-            r = requests.get(f"{FB_GRAPH}/me", params={"fields": "id"}, headers=h, timeout=15)
+        app_id = FB_APP_ID
+        at = {"Authorization": f"Bearer {app_id}|{FB_APP_SECRET}"}
+        r = requests.get(f"{FB_GRAPH}/debug_token", params={"input_token": FB_PAGE_TOKEN}, headers=at, timeout=15)
         if r.status_code != 200:
-            return f"❌ รหัสเพจใช้ไม่ได้: {say(r)}"
-        out = [f"✅ เพจ: {r.json().get('name') or 'เลข ' + str(r.json().get('id', '?'))}"]
-        r = requests.get(f"{FB_GRAPH}/app", headers=h, timeout=15)
-        if r.status_code != 200:
-            return "\n".join(out + [f"❌ หาแอปไม่เจอ: {say(r)}"])
-        app_id = r.json()["id"]
+            return f"❌ App secret ไม่ตรงกับแอป {app_id}: {say(r)}"
+        d = r.json().get("data") or {}
+        if not d.get("is_valid"):
+            return f"❌ รหัสเพจใช้ไม่ได้: {str((d.get('error') or {}).get('message') or 'หมดอายุหรือถูกยกเลิก')[:150]}"
+        miss = [x for x in ("pages_messaging", "pages_manage_metadata") if x not in (d.get("scopes") or [])]
+        out = [("✅" if d.get("type") == "PAGE" and not miss else "❌") + f" รหัสเพจ: ชนิด {d.get('type')} เลขเพจ {d.get('profile_id') or '-'}"
+               + (f" ขาดสิทธิ์ {', '.join(miss)}" if miss else "") + (" หมดอายุ " + datetime.fromtimestamp(d["expires_at"], TZ).strftime("%d/%m/%Y %H:%M") if d.get("expires_at") else " ไม่มีวันหมดอายุ")]
         base = (os.environ.get("RENDER_EXTERNAL_URL") or "https://line-slip-bot-1-iq8e.onrender.com").rstrip("/")
-        r = requests.post(f"{FB_GRAPH}/{app_id}/subscriptions", timeout=30, headers={"Authorization": f"Bearer {app_id}|{FB_APP_SECRET}"},
+        r = requests.post(f"{FB_GRAPH}/{app_id}/subscriptions", timeout=30, headers={**at},
                           json={"object": "page", "callback_url": f"{base}/fb/webhook", "verify_token": FB_VERIFY_TOKEN, "fields": FB_FIELDS})
         out.append("✅ Webhooks ของแอป" if r.status_code == 200 else f"❌ Webhooks ของแอป: {say(r)}")
         return "\n".join(out)
@@ -6911,7 +6913,7 @@ def _fb_setup(action: str = "link") -> str:
     h, out, good = {"Authorization": f"Bearer {FB_PAGE_TOKEN}"}, [], True
     if action == "link":
         out.append(_fb_webhook_setup())
-        if "❌ รหัสเพจ" in out[0] or "❌ ต่อ Meta" in out[0]:
+        if out[0].startswith("❌") and "\n" not in out[0]:
             return out[0]
     for name, how, path, body in steps:
         try:
