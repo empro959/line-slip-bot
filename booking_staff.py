@@ -74,10 +74,11 @@ def _bubble(title, sub, body, footer, color=PINK):
 
 
 class BookingStaff:
-    def __init__(self, db, tz, pos_call, sync, push, edit_url="", secret="", log=print, now=None):
+    def __init__(self, db, tz, pos_call, sync, push, edit_url="", secret="", log=print, now=None, chat_of=None):
         """push(กลุ่ม, [ข้อความ dict]) · sync = BookingSync (จดผลจาก POS + แจ้งลูกค้า) · edit_url = หน้าแก้ไขบนเว็บ (ว่าง = ไม่มีปุ่มแก้ไข)"""
         self.db, self.tz, self.pos_call, self.sync, self.push = db, tz, pos_call, sync, push
         self.edit_url, self.secret, self.log = edit_url, secret, log
+        self.chat_of = chat_of or (lambda ref: {"l": "line", "f": "fb"}.get(str(ref or "")[:1]))
         self._clock = now or (lambda: datetime.now(tz))
 
     # ── ฐานข้อมูลบอท ──
@@ -183,10 +184,13 @@ class BookingStaff:
             self.sync.apply(res["booking"])
         return res
 
-    @staticmethod
-    def _told(b) -> str:
+    def _chat(self, r):
+        """แชทที่จะส่งผลให้ลูกค้า — อ่านจากฝั่งบอท เพราะลูกค้าผูกแชททีหลังได้ (ปุ่มรับผลในหน้าติดตาม)"""
+        return self.chat_of((self.row(r["id"]) or r).get("ref"))
+
+    def _told(self, b, r) -> str:
         return {"line": "ระบบกำลังส่งข้อความบอกลูกค้าใน LINE", "fb": "ระบบกำลังส่งข้อความบอกลูกค้าใน Facebook"}.get(
-            b.get("src") if b.get("ref") else "", f"ลูกค้าไม่ได้จองผ่านแชท ช่วยโทรบอกลูกค้าที่ {_phone(b.get('phone')) or '-'}")
+            self._chat(r), f"ลูกค้าไม่ได้จองผ่านแชท ช่วยโทรบอกลูกค้าที่ {_phone(b.get('phone')) or '-'}")
 
     @staticmethod
     def _refund(b) -> str:
@@ -223,20 +227,20 @@ class BookingStaff:
             if res.get("ok"):
                 b = res["booking"]
                 dep = "\nมัดจำรับแล้ว · แคชเชียร์อย่าลืมลงบัญชีใน POS หน้า จอง/เหมา" if act == "dep" else ""
-                return {"text": f"✅ ยืนยันการจองแล้ว โดย {who}\n{brief(b)}{dep}\n{self._told(b)}"}
+                return {"text": f"✅ ยืนยันการจองแล้ว โดย {who}\n{brief(b)}{dep}\n{self._told(b, r)}"}
             if res.get("error") == "deposit":
                 return {"flex": _bubble("ต้องรับมัดจำก่อน", brief(b), [_t(f"มัดจำ {_money(res.get('amount'))} ยังไม่ได้รับ", weight="bold"),
                         _t("กดปุ่มนี้เมื่อได้รับเงินจริงแล้วเท่านั้น", size="sm", color=GREY)], [_btn("รับมัดจำแล้ว ยืนยัน", _pb("dep", rid), "primary", GREEN)]),
                         "alt": "ต้องรับมัดจำก่อนยืนยัน"}
         elif act == "no":
             return {"flex": _bubble("ยกเลิกการจองที่ยืนยันแล้ว?" if done else "ปฏิเสธคำขอจองนี้?", brief(b),
-                    [_t("ลูกค้าจะได้ข้อความว่าร้านรับการจองนี้ไม่ได้" if b.get("ref") else "ลูกค้าไม่ได้จองผ่านแชท ต้องโทรบอกเอง", size="sm")]
+                    [_t("ลูกค้าจะได้ข้อความว่าร้านรับการจองนี้ไม่ได้" if self._chat(r) else "ลูกค้าไม่ได้จองผ่านแชท ต้องโทรบอกเอง", size="sm")]
                     + ([_t(self._refund(b).strip(), weight="bold", color=RED)] if self._refund(b) else []),
                     [_btn("ใช่ ยกเลิก" if done else "ใช่ ปฏิเสธ", _pb("noyes", rid), "primary", RED)], RED), "alt": "ยืนยันการปฏิเสธคำขอจอง"}
         elif act == "noyes":
             res = self._put(r, who, {"state": "X"})
             if res.get("ok"):
-                return {"text": f"❌ {'ยกเลิก' if done else 'ปฏิเสธ'}การจองแล้ว โดย {who}\n{brief(b)}\n{self._told(b)}{self._refund(b)}"}
+                return {"text": f"❌ {'ยกเลิก' if done else 'ปฏิเสธ'}การจองแล้ว โดย {who}\n{brief(b)}\n{self._told(b, r)}{self._refund(b)}"}
         elif act in ("cx", "keep"):
             if not b.get("cancelReq"):
                 return None
@@ -262,7 +266,7 @@ class BookingStaff:
         got = self.pos_call("bot_booking_get", [r["pos_id"]])
         if not got.get("ok"):
             return {"ok": False, "error": "ไม่พบการจองนี้ใน POS แล้ว"}
-        return {"ok": True, "b": {x: got["booking"].get(x) for x in self.FIELDS}, "chat": bool(got["booking"].get("ref"))}
+        return {"ok": True, "b": {x: got["booking"].get(x) for x in self.FIELDS}, "chat": bool(self._chat(r))}
 
     def save(self, k, p) -> dict:
         """p: {act: save|ok|dep, name, phone, date, time, guests, tables[], zone, note}"""
@@ -300,7 +304,7 @@ class BookingStaff:
             b = res["booking"]
             if was.get("status") != "request" and any(str(was.get(x) or "") != str(b.get(x) or "") for x in ("date", "time", "guests", "tables", "zone")):
                 self._set(r["id"], cust_told=None, cust_tries=0)      # ยืนยันไปแล้วและรายละเอียดเปลี่ยน → ส่งข้อความยืนยันฉบับใหม่ให้ลูกค้า
-            return {"ok": True, "b": {x: b.get(x) for x in self.FIELDS}, "chat": bool(b.get("ref"))}
+            return {"ok": True, "b": {x: b.get(x) for x in self.FIELDS}, "chat": bool(self._chat(r))}
         e = res.get("error")
         if e == "clash":
             t = res.get("tables") or []

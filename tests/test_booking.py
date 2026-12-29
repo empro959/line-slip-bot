@@ -364,5 +364,78 @@ class Chat(Base):
             self.assertEqual(cl.get("/fb/webhook?hub.mode=subscribe&hub.verify_token=x&hub.challenge=77").status_code, 403)
 
 
+class Claim(Chat):
+    """จองจาก Facebook/เว็บ แล้วกดปุ่มขอรับผลใน LINE หรือ Messenger (เจ้านายสั่ง 29 ธ.ค. 69)"""
+    KEY = "1a2b3c4d5e" + "f" * 10
+
+    def add(self, status="PENDING", key=None, by=None):
+        with app._db() as c:
+            c.insert_returning_id("INSERT INTO reservations (origin_group_id,customer,people,resv_datetime,resv_date,table_no,status,created_at,bkey,confirmed_by) "
+                                  "VALUES ('pos','คุณเอ','4 คน','31/12 19:00','2099-12-31','B4',?,?,?,?)", (status, "2026-12-29 10:00:00", key or self.KEY, by))
+            c.commit()
+
+    def row(self):
+        return dict(app._db().execute("SELECT * FROM reservations ORDER BY id DESC LIMIT 1").fetchone())
+
+    def test_claim_then_result_arrives_in_line(self):
+        self.add()
+        self.assertEqual(self.c.link_state(self.KEY), {"ok": True, "ready": True, "linked": None, "ref": None, "code": "1a2b3c4d5e", "fb": True})
+        self.assertIn("แจ้งผลในแชทนี้", self.c.line_reply("U7", "รับผลการจอง 1a2b3c4d5e"))
+        s = self.c.link_state(self.KEY)
+        self.assertEqual(s["linked"], "line")
+        self.assertRegex(s["ref"], r"^l[0-9a-f]{16}$")        # แก้คำขอใหม่ ฟอร์มส่ง ref นี้ต่อ ไม่ต้องกดซ้ำ
+        self.assertTrue(self.c.tell(self.row()["ref"], "CONFIRMED", self.row()))
+        self.assertEqual(self.line[0][0], "U7")
+
+    def test_claim_after_shop_answered_gives_result_at_once_no_repeat(self):
+        self.add("CONFIRMED", by="LINE: ดอย")
+        self.assertIn("ยืนยันการจองแล้ว", self.c.line_reply("U7", "รับผลการจอง 1a2b3c4d5e"))
+        self.assertEqual(self.row()["cust_told"], "CONFIRMED")
+        self.add("CANCELLED", key="aaaaaaaaaabbbbbbbbbb", by="ลูกค้า")
+        self.assertIn("ยกเลิกไปแล้ว", self.c.line_reply("U7", "รับผลการจอง aaaaaaaaaa"))
+
+    def test_wrong_code_and_fetch_first(self):
+        self.assertIn("ไม่พบ", self.c.line_reply("U7", "รับผลการจอง 1a2b3c4d5e"))
+        self.c.refresh = self.add                             # กดเร็วกว่ารอบเชื่อม → ไปรับจาก POS ก่อน
+        self.assertIn("แจ้งผลในแชทนี้", self.c.line_reply("U7", "รับผลการจอง 1a2b3c4d5e"))
+        for t in ("รับผลการจอง", "รับผลการจอง 1a2b", "รับผลการจอง %%%%%%%%%%", "รับผลการจอง " + "a" * 20):
+            self.assertIsNone(self.c.line_reply("U7", t), t)
+        for k in ("", None, "1a2b3c4d5e", "%" * 20, 5, ["x"]):
+            self.assertFalse(self.c.link_state(k)["ok"], k)
+
+    def test_messenger_button_existing_new_and_standby(self):
+        self.add()
+        rf = {"ref": "bk_1a2b3c4d5e", "source": "SHORTLINK", "type": "OPEN_THREAD"}
+        self.c.fb_answer = False
+        for i, (ev, sb) in enumerate((({"referral": rf}, False), ({"postback": {"payload": "start", "referral": rf}}, False), ({"referral": rf}, True),
+                                      ({"message": {"text": "รับผลการจอง 1a2b3c4d5e"}}, False))):
+            self.assertEqual(self.c.fb_event({"sender": {"id": f"P{i}"}, **ev}, sb), "claim")
+            self.assertEqual((self.fb[-1][0], self.c.link_state(self.KEY)["linked"]), (f"P{i}", "fb"))
+        n = len(self.fb)
+        self.assertEqual(self.msg("ขอจองโต๊ะ 4 คน"), "listen")      # AI ของ Meta ตอบอยู่ บอทไม่ตอบซ้ำ
+        self.assertEqual(self.c.fb_event({"sender": {"id": "P1"}, "referral": {"ref": "promo"}}), "ignore")
+        self.assertEqual(len(self.fb), n)
+
+    def test_owner_can_claim_too(self):
+        self.add()
+        sent = []
+        ev = NS(source=NS(type="user", user_id="Uadmin"), message=NS(type="text", text="รับผลการจอง 1a2b3c4d5e"), reply_token="r")
+        with mock.patch.object(app, "_booking_chat", self.c), mock.patch.object(app, "ADMIN_USER_IDS", {"Uadmin"}), \
+                mock.patch.object(app.line_bot_api, "reply_message", lambda t, m: sent.append(m.text)):
+            self.assertTrue(app._is_customer_dm(ev))
+            ev.message.text = "จองโต๊ะ"
+            self.assertFalse(app._is_customer_dm(ev))          # คำสั่งแอดมินอื่นเดินทางเดิม
+        self.assertEqual(len(sent), 1)
+
+    def test_http_state(self):
+        self.add()
+        with mock.patch.multiple(app, _booking_chat=self.c, BOOK_SYNC=True, BOOK_FORM_URL=FORM):
+            cl = app.app.test_client()
+            self.assertTrue(cl.post("/book/chat", json={"k": self.KEY}).get_json()["ready"])
+            self.assertEqual(cl.options("/book/chat").status_code, 200)
+            for bad in ("x", [], None):
+                self.assertFalse(cl.post("/book/chat", json=bad).get_json()["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

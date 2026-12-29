@@ -24,6 +24,17 @@ _WANT = re.compile(r"จอง|book(?:ing)?\b|reserv", re.I)
 _NOT_WANT = re.compile(r"ยกเลิก|เลื่อน|cancel|จองไว้|จองแล้ว|วงดนตรี|สมัครงาน", re.I)
 
 
+_CLAIM = re.compile(r"รับผลการจอง\s*[:#]?\s*([0-9a-f]{10})(?![0-9a-f])", re.I)
+_CLAIM_REF = re.compile(r"^bk_([0-9a-f]{10})$")
+CLAIM_LEN = 10
+
+
+def claim_code(text):
+    """'รับผลการจอง 1a2b3c4d5e' (ปุ่มในหน้าติดตามการจองพิมพ์ให้) → รหัส 10 ตัวแรกของกุญแจใบจอง (สั้นเกินจะใช้เปิดใบจองได้)"""
+    m = _CLAIM.search(str(text or ""))
+    return m.group(1).lower() if m else None
+
+
 def is_book_command(text) -> bool:
     """'จองโต๊ะ' ลอยๆ (ปุ่มเมนู/พิมพ์สั้น) — ใช้กับ LINE ที่พนักงานตอบแชทอยู่ จึงไม่แทรกประโยคอื่น"""
     return bool(_CMD.match(re.sub(r"^[^\w\u0E00-\u0E7F]+", "", str(text or ""))))     # ปุ่มเมนูมักมีไอคอนนำหน้า
@@ -44,15 +55,18 @@ def fb_signature_ok(secret: str, body: bytes, header: str) -> bool:
 
 class BookingChat:
     def __init__(self, db, form_url, send_line=None, send_fb=None, shop_phone="", fb_skip=("จองโต๊ะ",),
-                 fb_testers=(), fb_quiet_sec=12 * 3600, now=time.time, log=print):
+                 fb_testers=(), fb_quiet_sec=12 * 3600, now=time.time, log=print, refresh=None, fb_answer=True):
         """send_line(uid, text) · send_fb(psid, text) → โยน error ถ้าส่งไม่ได้
         fb_skip = ข้อความของปุ่มสำเร็จรูป (แบบ ก) ที่ Meta ตอบให้แล้ว บอทไม่ตอบซ้ำ
+        refresh() = ไปรับการจองล่าสุดจาก POS เดี๋ยวนี้ (ลูกค้ากดปุ่มเร็วกว่ารอบเชื่อม)
+        fb_answer = ตอบข้อความเรื่องจองใน Messenger เองไหม · False = ปล่อยให้ AI ของ Meta ตอบ บอทส่งแค่ผลการจอง
         fb_testers = ถ้าใส่ จะตอบเฉพาะคนในรายชื่อ (ช่วงทดลองกับทีมร้าน)"""
         self.db, self.form_url = db, (form_url or "").strip()
         self.send_line, self.send_fb, self.shop_phone = send_line, send_fb, shop_phone
         self.fb_skip = {self._norm(x) for x in fb_skip if x}
         self.fb_testers, self.fb_quiet_sec = set(fb_testers), fb_quiet_sec
         self.now, self.log = now, log
+        self.refresh, self.fb_answer = refresh, fb_answer
 
     @staticmethod
     def _norm(s):
@@ -88,18 +102,70 @@ class BookingChat:
     def cleanup(self):
         self._do("DELETE FROM booking_links WHERE created_at<?", (self.now() - LINK_KEEP_SEC,))
 
+    # ── จองจากที่อื่น (Facebook/เว็บ) แล้วขอรับผลในแชทนี้ ──
+    def _by_code(self, code):
+        with self.db() as c:
+            rows = [dict(r) for r in c.execute("SELECT * FROM reservations WHERE bkey LIKE ? ORDER BY id DESC LIMIT 5", (code + "%",)).fetchall()]
+        rows = [r for r in rows if str(r.get("bkey") or "").startswith(code)]
+        return rows[0] if len(rows) == 1 else None
+
+    def claim(self, channel, uid, code) -> str:
+        """ผูกแชทนี้กับใบจอง → ข้อความตอบ (ตอบไปแล้ว = บอกผลเลย ไม่ต้องรอส่งอีกรอบ)"""
+        r = self._by_code(code)
+        if not r and self.refresh:
+            self.refresh()
+            r = self._by_code(code)
+        if not r:
+            return "ไม่พบการจองนี้ค่ะ ลองเปิดหน้าติดตามการจองแล้วกดปุ่มรับผลอีกครั้ง" + (f" หรือโทร {self.shop_phone}" if self.shop_phone else "")
+        ref = self.link_for(channel, uid).rsplit("/", 1)[1]
+        self._do("UPDATE reservations SET ref=?, cust_tries=0 WHERE id=?", (ref, r["id"]))
+        st = r.get("status")
+        if st in ("CONFIRMED", "CANCELLED"):
+            # เทียบสถานะเดิม: ถ้าร้านเพิ่งเปลี่ยนระหว่างนี้ ปล่อยให้รอบแจ้งผลส่งของใหม่ให้
+            self._do("UPDATE reservations SET cust_told=? WHERE id=? AND status=?", (st, r["id"], st))
+            return "การจองนี้ยกเลิกไปแล้วค่ะ" if st == "CANCELLED" and r.get("confirmed_by") == "ลูกค้า" else self.result_text(st, r)
+        self._do("UPDATE reservations SET cust_told=NULL WHERE id=? AND status=?", (r["id"], st))
+        when = " ".join(x for x in (self._thai_date(r.get("resv_date")), self._hhmm(r.get("resv_datetime"))) if x)
+        return (f"ได้รับแล้วค่ะ การจองของ {r.get('customer') or 'ลูกค้า'}\n{when} · {r.get('people') or ''}".rstrip(" ·")
+                + "\n\nตอนนี้รอร้านยืนยัน เมื่อร้านตอบจะแจ้งผลในแชทนี้ค่ะ")
+
+    def chat_of(self, ref):
+        """ref ของใบจอง → 'line' / 'fb' / None (ไม่มีแชทให้ส่งผล)"""
+        r = self._one("SELECT channel FROM booking_links WHERE ref=?", (re.sub(r"^[lf](?=[0-9a-f]{16}$)", "", ref or ""),)) if ref else None
+        return r["channel"] if r else None
+
+    def link_state(self, key) -> dict:
+        """หน้าติดตามการจองถามว่าใบนี้มีแชทรับผลหรือยัง (ต้องมีกุญแจเต็ม)"""
+        if not re.fullmatch(r"[0-9a-f]{16,40}", str(key or "")):
+            return {"ok": False}
+        r = self._one("SELECT ref FROM reservations WHERE bkey=? LIMIT 1", (key,))
+        ch = self.chat_of(r["ref"]) if r else None
+        return {"ok": True, "ready": bool(r), "linked": ch, "ref": r["ref"] if ch else None, "code": key[:CLAIM_LEN],
+                "fb": bool(self.send_fb and not self.fb_testers)}
+
     # ── LINE ──
     def line_reply(self, uid, text):
         """ข้อความที่จะ reply (ฟรี) หรือ None = เงียบ"""
+        if self.form_url and uid and claim_code(text):
+            return self.claim("line", uid, claim_code(text))
         if not self.form_url or not uid or not is_book_command(text):
             return None
         return self.link_text(self.link_for("line", uid))
 
     # ── Messenger ──
-    def fb_event(self, ev) -> str:
-        """หนึ่ง messaging event → ทำอะไรไป (ไว้ log/เทสต์)"""
+    def fb_event(self, ev, standby=False) -> str:
+        """หนึ่ง messaging event → ทำอะไรไป (ไว้ log/เทสต์) · standby = AI ของ Meta/คนอื่นถือแชทอยู่ เราแค่ฟัง"""
         msg = ev.get("message") or {}
         text = msg.get("text") or ""
+        who = (ev.get("sender") or {}).get("id")
+        if who and self.form_url and self.send_fb and not msg.get("is_echo"):
+            # กดปุ่ม 'รับผลทาง Messenger' (m.me?ref=bk_...) : แชทเดิม = referral · แชทใหม่ = postback เริ่มต้นใช้งาน
+            rf = (ev.get("referral") or (ev.get("postback") or {}).get("referral") or msg.get("referral") or {}).get("ref")
+            m = _CLAIM_REF.match(str(rf or ""))
+            code = m.group(1) if m else claim_code(text)
+            if code:
+                self.send_fb(who, self.claim("fb", who, code))
+                return "claim"
         if msg.get("is_echo"):
             # ข้อความที่เพจส่งออก: มีลิงก์ฟอร์ม = บอท/ปุ่มสำเร็จรูปส่ง · นอกนั้น = พนักงานตอบเอง → บอทหยุด
             psid = (ev.get("recipient") or {}).get("id")
@@ -111,6 +177,8 @@ class BookingChat:
         if not psid or not text or not self.form_url:
             return "ignore"
         self._do("UPDATE booking_links SET last_in=? WHERE channel='fb' AND uid=?", (self.now(), psid))
+        if standby or not self.fb_answer:
+            return "listen"
         if self.fb_testers and psid not in self.fb_testers:
             return "not-tester"
         if self._norm(text) in self.fb_skip:

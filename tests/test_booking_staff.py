@@ -104,6 +104,20 @@ class Staff(Base):
         self.now += timedelta(hours=1)
         self.assertEqual(self.f.announce(), 0)
 
+    def test_web_booking_linked_later_changes_what_staff_see(self):
+        """จองจาก Facebook ไม่มีแชท → พนักงานถูกบอกให้โทร · ลูกค้ากดรับผลทาง LINE แล้ว → ระบบส่งเอง"""
+        self.f.chat_of = self.chat.chat_of
+        self.book(ref="")
+        self.assertIn("โทรบอกลูกค้า", self.f.press("ok", self.rid, "ดอย")["text"])
+        key = app.get_reservation(self.rid)["bkey"]
+        self.assertIn("ยืนยันการจองแล้ว", self.chat.line_reply("U9", "รับผลการจอง " + key[:10]))
+        self.sync.run_once()
+        self.assertEqual(self.told, [])                       # บอกผลใน reply ไปแล้ว ไม่ส่งซ้ำ
+        self.assertTrue(self.f.view(self.f.token(self.rid))["chat"])
+        self.assertIn("ใน LINE", self.f.press("noyes", self.rid, "ดอย")["text"])
+        self.sync.run_once()
+        self.assertEqual(self.told[0][0], "U9")
+
     def test_reject_asks_first(self):
         self.book()
         m = self.f.press("no", self.rid, "ดอย")

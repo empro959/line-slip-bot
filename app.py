@@ -6864,7 +6864,24 @@ _booking_chat = booking_customer.BookingChat(
     db=_db, form_url=BOOK_FORM_URL, send_line=lambda uid, text: _push(uid, TextSendMessage(text=text)),
     send_fb=_fb_send if FB_PAGE_TOKEN else None, shop_phone=os.environ.get("SHOP_PHONE", "").strip(),
     fb_skip=[x.strip() for x in os.environ.get("FB_FAQ_TEXT", "จองโต๊ะ").split(",")],
-    fb_testers=[x.strip() for x in os.environ.get("FB_TESTERS", "").split(",") if x.strip()])
+    fb_testers=[x.strip() for x in os.environ.get("FB_TESTERS", "").split(",") if x.strip()],
+    fb_answer=os.environ.get("FB_ANSWER", "").strip() == "1",      # ปิดไว้: เพจใช้ AI ของ Meta ตอบแชทอยู่ บอทส่งแค่ผลการจอง
+    refresh=lambda: _booking_sync.run_once() if BOOK_SYNC else None)
+
+
+def _fb_setup() -> str:
+    """แอดมินพิมพ์ 'ตั้งค่าเฟซบุ๊กจอง' หลังใส่รหัสใน Render → ผูกแอปกับเพจให้ครบในครั้งเดียว (ทำซ้ำได้)"""
+    if not (FB_PAGE_TOKEN and FB_APP_SECRET and FB_VERIFY_TOKEN):
+        return "ยังใส่รหัส Facebook ใน Render ไม่ครบ พิมพ์ เช็คระบบจอง เพื่อดูว่าขาดตัวไหน"
+    h, out = {"Authorization": f"Bearer {FB_PAGE_TOKEN}"}, []
+    for name, path, body in (("รับเหตุการณ์จากเพจ", "subscribed_apps", {"subscribed_fields": "messages,message_echoes,messaging_postbacks,messaging_referrals,standby"}),
+                             ("ปุ่มเริ่มต้นใช้งาน", "messenger_profile", {"get_started": {"payload": "start"}})):
+        try:
+            r = requests.post(f"{FB_GRAPH}/me/{path}", headers=h, json=body, timeout=15)
+            out.append(f"✅ {name}" if r.status_code == 200 else f"❌ {name}: {((r.json().get('error') or {}).get('message') or r.status_code)}"[:200])
+        except Exception as e:
+            out.append(f"❌ {name}: {type(e).__name__}")
+    return "\n".join(out)
 
 
 def _pos_book_call(fn: str, args: list) -> dict:
@@ -6900,7 +6917,7 @@ _booking_staff = booking_staff.BookingStaff(
     db=_db, tz=TZ, pos_call=_pos_book_call, sync=_booking_sync,
     push=lambda g, ms: _push(g, [_book_staff_msgs(m) for m in ms]),
     edit_url=BOOK_FORM_URL.replace("#/book", "#/bks") if "#/book" in BOOK_FORM_URL else "", secret=LINE_SECRET or "",
-    log=lambda m: print(m, flush=True))
+    log=lambda m: print(m, flush=True), chat_of=_booking_chat.chat_of)
 
 
 _book_last = {"at": None, "res": {}}
@@ -6933,6 +6950,7 @@ def _book_health_text() -> str:
                        else f"❌ Facebook: Meta ไม่รับรหัสเพจ (HTTP {r.status_code})")
         except Exception as e:
             out.append(f"❌ Facebook ต่อไม่ได้: {type(e).__name__}")
+        out.append("   " + ("บอทตอบแชทเรื่องจองเอง" if _booking_chat.fb_answer else "ส่งแค่ผลการจอง (AI ของ Meta ตอบแชท)"))
         if _booking_chat.fb_testers:
             out.append(f"   โหมดทดลอง: ตอบเฉพาะทีมร้าน {len(_booking_chat.fb_testers)} คน")
     return "\n".join(out)
@@ -7202,6 +7220,21 @@ def book_poke():
     return "", 204
 
 
+@app.route("/book/chat", methods=["POST", "OPTIONS"])
+def book_chat_state():
+    """หน้าติดตามการจองของลูกค้าถามว่าใบนี้ผูกแชทรับผลหรือยัง · ต้องส่งกุญแจใบจองเต็ม"""
+    if not (BOOK_SYNC and BOOK_FORM_URL):
+        abort(404)
+    if request.method == "OPTIONS":
+        return _book_staff_json({})
+    p = request.get_json(silent=True) if (request.content_length or 0) <= 2000 else None
+    try:
+        return _book_staff_json(_booking_chat.link_state(p.get("k") if isinstance(p, dict) else None))
+    except Exception as e:
+        print(f"[book-chat] ถามสถานะแชท: {str(e)[:120]}", flush=True)
+        return _book_staff_json({"ok": False}, 503)
+
+
 @app.route("/book/staff", methods=["POST", "OPTIONS"])
 def book_staff_api():
     """หน้าแก้ไขการจองของพนักงาน (เปิดจากปุ่มในการ์ด) · รหัสในลิงก์เซ็นด้วย LINE_SECRET · ส่งรหัสใน body ไม่ค้างใน log"""
@@ -7245,12 +7278,12 @@ def fb_webhook():
 
     def _work():
         for en in data.get("entry") or []:
-            for ev in en.get("messaging") or []:
+            for ev, sb in [(e, False) for e in en.get("messaging") or []] + [(e, True) for e in en.get("standby") or []]:
                 try:
                     mid = (ev.get("message") or {}).get("mid")
                     if mid and not _msg_once(mid, "fb"):
                         continue             # Meta ส่งซ้ำเมื่อเราตอบช้า
-                    print(f"[fb] {_booking_chat.fb_event(ev)}", flush=True)
+                    print(f"[fb] {_booking_chat.fb_event(ev, sb)}", flush=True)
                 except Exception as e:
                     print(f"[fb] ตอบไม่ได้: {str(e)[:150]}", flush=True)
     threading.Thread(target=_work, daemon=True).start()   # Meta ต้องได้ 200 เร็ว
@@ -7422,7 +7455,8 @@ def _is_customer_dm(event) -> bool:
         return False
     uid = getattr(src, "user_id", "") or ""
     if uid in ADMIN_USER_IDS or uid in DM_ALLOW_USERS:
-        return False
+        # 'รับผลการจอง <รหัส>' ใช้ได้ทุกคน เจ้าของ/พนักงานจองเองก็รับผลได้
+        return bool(booking_customer.claim_code(getattr(getattr(event, "message", None), "text", None))) and _customer_booking_reply(event, uid)
     if _customer_booking_reply(event, uid):
         return True          # ตอบเรื่องจองไปแล้ว ส่วนอื่นของบอทยังไม่ยุ่งกับลูกค้า
     print(f"[dm-guard] เมิน DM จากผู้ใช้ที่ไม่ได้อนุญาต uid=…{uid[-6:]} "
@@ -8436,6 +8470,9 @@ def handle_text(event):
     _clear_group_left(group_id)   # มีข้อความเข้ามา = บอทยังอยู่ในกลุ่ม → ปลดมาร์ค left ถ้าเคยติด (self-heal)
     if _cmd in ("เช็คระบบจอง", "เช็กระบบจอง") and getattr(event.source, "user_id", "") in ADMIN_USER_IDS:
         line_bot_api.reply_message(event.reply_token, TextSendMessage(text=_book_health_text()))
+        return
+    if _cmd in ("ตั้งค่าเฟซบุ๊กจอง", "ตั้งค่าเฟสบุ๊คจอง", "ตั้งค่าfacebookจอง") and getattr(event.source, "user_id", "") in ADMIN_USER_IDS:
+        line_bot_api.reply_message(event.reply_token, TextSendMessage(text=_fb_setup()))
         return
     # เมนูคำสั่ง
     if _cmd in ("help", "คำสั่ง", "ช่วยเหลือ", "เมนู", "menu", "คำสั่งบอท"):
