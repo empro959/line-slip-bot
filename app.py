@@ -6887,7 +6887,7 @@ def _fb_webhook_setup() -> str:
         d = r.json().get("data") or {}
         if not d.get("is_valid"):
             return f"❌ รหัสเพจใช้ไม่ได้: {str((d.get('error') or {}).get('message') or 'หมดอายุหรือถูกยกเลิก')[:150]}"
-        miss = [x for x in ("pages_messaging", "pages_manage_metadata") if x not in (d.get("scopes") or [])]
+        miss = [x for x in ("pages_messaging",) if x not in (d.get("scopes") or [])]
         out = [("✅" if d.get("type") == "PAGE" and not miss else "❌") + f" รหัสเพจ: ชนิด {d.get('type')} เลขเพจ {d.get('profile_id') or '-'}"
                + (f" ขาดสิทธิ์ {', '.join(miss)}" if miss else "") + (" หมดอายุ " + datetime.fromtimestamp(d["expires_at"], TZ).strftime("%d/%m/%Y %H:%M") if d.get("expires_at") else " ไม่มีวันหมดอายุ")]
         base = (os.environ.get("RENDER_EXTERNAL_URL") or "https://line-slip-bot-1-iq8e.onrender.com").rstrip("/")
