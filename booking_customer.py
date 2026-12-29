@@ -27,6 +27,7 @@ _NOT_WANT = re.compile(r"ยกเลิก|เลื่อน|cancel|จอง�
 _CLAIM = re.compile(r"รับผลการจอง\s*[:#]?\s*([0-9a-f]{10})(?![0-9a-f])", re.I)
 _CLAIM_REF = re.compile(r"^bk_([0-9a-f]{10})$")
 CLAIM_LEN = 10
+FB_BOOK = "book"      # payload ของปุ่ม 'จองโต๊ะ' ใน Messenger
 
 
 def claim_code(text):
@@ -166,6 +167,11 @@ class BookingChat:
             if code:
                 self.send_fb(who, self.claim("fb", who, code))
                 return "claim"
+            if (ev.get("postback") or {}).get("payload") == FB_BOOK and not (self.fb_testers and who not in self.fb_testers):
+                # ปุ่ม 'จองโต๊ะ' ในแชท (คำถามเริ่มแชท/เมนู): ลูกค้ากดเองชัดเจน ตอบเสมอแม้ AI ของ Meta ตอบแชทอยู่ · ลิงก์ผูกแชทนี้ ผลจึงกลับมาเอง
+                self.send_fb(who, self.link_text(self.link_for("fb", who)))
+                self._do("UPDATE booking_links SET last_in=? WHERE channel='fb' AND uid=?", (self.now(), who))
+                return "link"
         if msg.get("is_echo"):
             # ข้อความที่เพจส่งออก: มีลิงก์ฟอร์ม = บอท/ปุ่มสำเร็จรูปส่ง · นอกนั้น = พนักงานตอบเอง → บอทหยุด
             psid = (ev.get("recipient") or {}).get("id")

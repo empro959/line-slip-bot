@@ -6875,7 +6875,10 @@ def _fb_setup() -> str:
         return "ยังใส่รหัส Facebook ใน Render ไม่ครบ พิมพ์ เช็คระบบจอง เพื่อดูว่าขาดตัวไหน"
     h, out = {"Authorization": f"Bearer {FB_PAGE_TOKEN}"}, []
     for name, path, body in (("รับเหตุการณ์จากเพจ", "subscribed_apps", {"subscribed_fields": "messages,message_echoes,messaging_postbacks,messaging_referrals,standby"}),
-                             ("ปุ่มเริ่มต้นใช้งาน", "messenger_profile", {"get_started": {"payload": "start"}})):
+                             ("ปุ่มเริ่มต้นใช้งาน", "messenger_profile", {"get_started": {"payload": "start"}}),
+                             ("ปุ่มจองโต๊ะตอนเปิดแชทใหม่", "messenger_profile", {"ice_breakers": [{"locale": "default", "call_to_actions": [{"question": "จองโต๊ะ", "payload": booking_customer.FB_BOOK}]}]}),
+                             ("ปุ่มจองโต๊ะในเมนูแชท", "messenger_profile", {"persistent_menu": [{"locale": "default", "composer_input_disabled": False, "call_to_actions": [
+                                 {"type": "postback", "title": "จองโต๊ะ", "payload": booking_customer.FB_BOOK}]}]})):
         try:
             r = requests.post(f"{FB_GRAPH}/me/{path}", headers=h, json=body, timeout=15)
             out.append(f"✅ {name}" if r.status_code == 200 else f"❌ {name}: {((r.json().get('error') or {}).get('message') or r.status_code)}"[:200])
