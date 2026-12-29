@@ -6869,18 +6869,47 @@ _booking_chat = booking_customer.BookingChat(
     refresh=lambda: _booking_sync.run_once() if BOOK_SYNC else None, fb_public=lambda: _get_meta("fb_book_public") == "1")
 
 
+FB_FIELDS = "messages,message_echoes,messaging_postbacks,messaging_referrals,standby"
+
+
+def _fb_webhook_setup() -> str:
+    """ตั้ง Webhooks ของแอป Meta จากบอทเลย (แทนการกดในหน้าเว็บ) + บอกว่ารหัสเป็นของเพจไหน กันผูกผิดเพจ"""
+    h = {"Authorization": f"Bearer {FB_PAGE_TOKEN}"}
+    say = lambda r: str((r.json().get("error") or {}).get("message") or r.status_code)[:180]
+    try:
+        r = requests.get(f"{FB_GRAPH}/me", params={"fields": "name"}, headers=h, timeout=15)
+        if r.status_code != 200:
+            return f"❌ รหัสเพจใช้ไม่ได้: {say(r)}"
+        out = [f"✅ เพจ: {r.json().get('name', '?')}"]
+        r = requests.get(f"{FB_GRAPH}/app", headers=h, timeout=15)
+        if r.status_code != 200:
+            return "\n".join(out + [f"❌ หาแอปไม่เจอ: {say(r)}"])
+        app_id = r.json()["id"]
+        base = (os.environ.get("RENDER_EXTERNAL_URL") or "https://line-slip-bot-1-iq8e.onrender.com").rstrip("/")
+        r = requests.post(f"{FB_GRAPH}/{app_id}/subscriptions", timeout=30, headers={"Authorization": f"Bearer {app_id}|{FB_APP_SECRET}"},
+                          json={"object": "page", "callback_url": f"{base}/fb/webhook", "verify_token": FB_VERIFY_TOKEN, "fields": FB_FIELDS})
+        out.append("✅ Webhooks ของแอป" if r.status_code == 200 else f"❌ Webhooks ของแอป: {say(r)}")
+        return "\n".join(out)
+    except Exception as e:
+        return f"❌ ต่อ Meta ไม่ได้: {type(e).__name__}"
+
+
 def _fb_setup(action: str = "link") -> str:
     """คำสั่งแอดมินใน LINE (ทำซ้ำได้): link = ผูกแอปกับเพจ · on/off = โชว์/ซ่อนปุ่มจองใน Messenger ให้ลูกค้า (เปิดหลังแอป Meta เผยแพร่แล้วเท่านั้น)"""
     if not (FB_PAGE_TOKEN and FB_APP_SECRET and FB_VERIFY_TOKEN):
         return "ยังใส่รหัส Facebook ใน Render ไม่ครบ พิมพ์ เช็คระบบจอง เพื่อดูว่าขาดตัวไหน"
     prof, pay = "messenger_profile", booking_customer.FB_BOOK
-    steps = {"link": [("รับเหตุการณ์จากเพจ", "post", "subscribed_apps", {"subscribed_fields": "messages,message_echoes,messaging_postbacks,messaging_referrals,standby"}),
+    steps = {"link": [("รับเหตุการณ์จากเพจ", "post", "subscribed_apps", {"subscribed_fields": FB_FIELDS}),
                       ("ปุ่มเริ่มต้นใช้งาน", "post", prof, {"get_started": {"payload": "start"}})],
              "on": [("ปุ่มจองโต๊ะตอนเปิดแชทใหม่", "post", prof, {"ice_breakers": [{"locale": "default", "call_to_actions": [{"question": "จองโต๊ะ", "payload": pay}]}]}),
                     ("ปุ่มจองโต๊ะในเมนูแชท", "post", prof, {"persistent_menu": [{"locale": "default", "composer_input_disabled": False, "call_to_actions": [
                         {"type": "postback", "title": "จองโต๊ะ", "payload": pay}]}]})],
              "off": [("เอาปุ่มจองโต๊ะออกจากแชท", "delete", prof, {"fields": ["ice_breakers", "persistent_menu"]})]}[action]
     h, out, good = {"Authorization": f"Bearer {FB_PAGE_TOKEN}"}, [], True
+    if action == "link":
+        out.append(_fb_webhook_setup())
+        if "❌ รหัสเพจ" in out[0] or "❌ ต่อ Meta" in out[0]:
+            return out[0]
     for name, how, path, body in steps:
         try:
             r = getattr(requests, how)(f"{FB_GRAPH}/me/{path}", headers=h, json=body, timeout=15)

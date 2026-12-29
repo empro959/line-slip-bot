@@ -440,8 +440,14 @@ class Claim(Chat):
         self.c.fb_public = lambda: app._get_meta("fb_book_public") == "1"
         see = lambda: self.c.link_state(self.KEY)["fb"]
         with mock.patch.multiple(app, FB_PAGE_TOKEN="t", FB_APP_SECRET="s", FB_VERIFY_TOKEN="v"), \
-                mock.patch.object(app.requests, "post", rq("post")), mock.patch.object(app.requests, "delete", rq("delete")):
-            self.assertEqual(app._fb_setup().count("✅"), 2)
+                mock.patch.object(app.requests, "post", rq("post")), mock.patch.object(app.requests, "delete", rq("delete")), \
+                mock.patch.object(app.requests, "get", lambda url, **k: NS(status_code=200, json=lambda: {"id": "77", "name": "ไส้ย่าง"})):
+            out = app._fb_setup()
+            self.assertEqual(out.count("✅"), 4)
+            self.assertIn("เพจ: ไส้ย่าง", out)
+            sub = calls[0][2]
+            self.assertEqual((sub["object"], sub["verify_token"]), ("page", "v"))
+            self.assertTrue(sub["callback_url"].startswith("https://") and sub["callback_url"].endswith("/fb/webhook"))
             self.assertNotIn("จองโต๊ะ", str(calls))               # ผูกเพจแล้วลูกค้ายังไม่เห็นปุ่ม
             self.assertFalse(see())
             code[0] = 400
@@ -453,6 +459,12 @@ class Claim(Chat):
             app._fb_setup("off")
             self.assertEqual(calls[-1][0], "delete")
             self.assertFalse(see())
+
+    def test_fb_bad_page_token_stops_early(self):
+        bad = NS(status_code=400, json=lambda: {"error": {"message": "expired"}})
+        with mock.patch.multiple(app, FB_PAGE_TOKEN="tok", FB_APP_SECRET="s", FB_VERIFY_TOKEN="v"), \
+                mock.patch.object(app.requests, "get", lambda *a, **k: bad), mock.patch.object(app.requests, "post", side_effect=AssertionError):
+            self.assertIn("expired", app._fb_setup())
 
     def test_try_link_before_public(self):
         self.assertEqual(self.c.fb_event({"sender": {"id": "P8"}, "referral": {"ref": "book"}}), "link")   # m.me/...?ref=book
