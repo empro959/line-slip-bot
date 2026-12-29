@@ -6869,6 +6869,7 @@ _booking_chat = booking_customer.BookingChat(
     refresh=lambda: _booking_sync.run_once() if BOOK_SYNC else None, fb_public=lambda: _get_meta("fb_book_public") == "1")
 
 
+_fb_seen = {}      # นับเหตุการณ์จาก Messenger ตั้งแต่บอทเปิด (ไว้ไล่ปัญหา ไม่มีข้อความลูกค้า)
 FB_FIELDS = "messages,message_echoes,messaging_postbacks,messaging_referrals,standby"
 
 
@@ -6923,6 +6924,33 @@ def _fb_setup(action: str = "link") -> str:
         _set_meta("fb_book_public", "1" if action == "on" else "0")
         out.append("✅ ลูกค้าเห็นปุ่มรับผลทาง Messenger แล้ว" if action == "on" else "✅ ซ่อนปุ่มรับผลทาง Messenger แล้ว")
     return "\n".join(out)
+
+
+def _fb_auto_setup(wait: float = 25) -> str:
+    """ใส่/เปลี่ยนรหัส Facebook ใน Render แล้วบอทผูกแอปกับเพจให้เองตอนเปิด (ครั้งเดียวต่อรหัสหนึ่งชุด · ไม่ผ่าน = ลองใหม่เมื่อเปิดรอบหน้า)
+    ไม่เปิดปุ่มให้ลูกค้า — อันนั้นต้องสั่งเอง · wait = รอให้เว็บพร้อมก่อน เพราะ Meta จะยิงกลับมาตรวจ /fb/webhook"""
+    if not (FB_PAGE_TOKEN and FB_APP_SECRET and FB_VERIFY_TOKEN):
+        return "off"
+    try:
+        time.sleep(wait)
+        sig = hashlib.sha256("|".join((FB_PAGE_TOKEN, FB_APP_SECRET, FB_VERIFY_TOKEN)).encode()).hexdigest()
+        if _get_meta("fb_setup_sig") == sig:
+            return "done"
+        out = _fb_setup("link")
+        _set_meta("fb_setup_result", out)
+        if "❌" not in out:
+            _set_meta("fb_setup_sig", sig)
+        print("[fb] ผูกแอปกับเพจ: " + out.replace("\n", " · "), flush=True)
+        return out
+    except Exception as e:
+        print(f"[fb] ผูกแอปกับเพจไม่สำเร็จ: {type(e).__name__}", flush=True)
+        return "error"
+
+
+def _is_admin_event(event) -> bool:
+    """LINE_ADMIN_USER_ID ตั้งเป็นรหัสกลุ่มผู้บริหารได้ → พิมพ์ในกลุ่มนั้น = แอดมิน"""
+    src = getattr(event, "source", None)
+    return any(x and x in ADMIN_USER_IDS for x in (getattr(src, "user_id", ""), getattr(src, "group_id", "")))
 
 
 def _pos_book_call(fn: str, args: list) -> dict:
@@ -7021,6 +7049,7 @@ def _booking_sync_loop():
 
 
 threading.Thread(target=_booking_sync_loop, daemon=True).start()       # จองโต๊ะ: บอท ↔ POS
+threading.Thread(target=_fb_auto_setup, daemon=True).start()            # รหัส Facebook ชุดใหม่ → ผูกแอปกับเพจเอง
 threading.Thread(target=_reservation_reminder_loop, daemon=True).start()
 threading.Thread(target=_pos_payables_push_loop, daemon=True).start()   # ยอดเจ้าหนี้ → หน้าสรุป Easy POS ใน POS ร้าน
 threading.Thread(target=_dining_scheduler_loop, daemon=True).start()   # คิวจับคู่บิล-สลิป (1 thread แทน Timer ต่อใบ)
@@ -7299,6 +7328,13 @@ def book_staff_api():
         return _book_staff_json({"ok": False, "error": "ต่อระบบ POS ไม่ได้ ลองใหม่อีกครั้ง"}, 503)
 
 
+@app.route("/fb/status", methods=["GET"])
+def fb_status():
+    """ผลผูก Facebook ล่าสุด (ชื่อเพจ + ผ่าน/ไม่ผ่าน) · ไม่มีรหัสและไม่มีข้อมูลลูกค้า"""
+    return {"ready": bool(FB_PAGE_TOKEN and FB_APP_SECRET and FB_VERIFY_TOKEN), "setup": (_get_meta("fb_setup_result") or "").split("\n"),
+            "public": _get_meta("fb_book_public") == "1", "seen": _fb_seen}
+
+
 @app.route("/fb/webhook", methods=["GET"])
 def fb_webhook_verify():
     """Meta ยืนยันที่อยู่ webhook ตอนตั้งค่าครั้งแรก"""
@@ -7325,9 +7361,12 @@ def fb_webhook():
                     mid = (ev.get("message") or {}).get("mid")
                     if mid and not _msg_once(mid, "fb"):
                         continue             # Meta ส่งซ้ำเมื่อเราตอบช้า
-                    print(f"[fb] {_booking_chat.fb_event(ev, sb)}", flush=True)
+                    act = _booking_chat.fb_event(ev, sb)
+                    _fb_seen[act] = _fb_seen.get(act, 0) + 1
+                    print(f"[fb] {act}", flush=True)
                 except Exception as e:
-                    print(f"[fb] ตอบไม่ได้: {str(e)[:150]}", flush=True)
+                    _fb_seen["error"] = str(e)[:150].replace(FB_PAGE_TOKEN, "***")
+                    print(f"[fb] ตอบไม่ได้: {_fb_seen['error']}", flush=True)
     threading.Thread(target=_work, daemon=True).start()   # Meta ต้องได้ 200 เร็ว
     return "OK"
 
@@ -8510,11 +8549,11 @@ def handle_text(event):
         print(f"[skip] ข้อความนี้ประมวลผลแล้ว (message_id ซ้ำ) group={group_id}", flush=True)
         return
     _clear_group_left(group_id)   # มีข้อความเข้ามา = บอทยังอยู่ในกลุ่ม → ปลดมาร์ค left ถ้าเคยติด (self-heal)
-    if _cmd in ("เช็คระบบจอง", "เช็กระบบจอง") and getattr(event.source, "user_id", "") in ADMIN_USER_IDS:
+    if _cmd in ("เช็คระบบจอง", "เช็กระบบจอง") and _is_admin_event(event):
         line_bot_api.reply_message(event.reply_token, TextSendMessage(text=_book_health_text()))
         return
-    _fb_act = {"ตั้งค่าเฟซบุ๊กจอง": "link", "ตั้งค่าเฟสบุ๊คจอง": "link", "เปิดปุ่มเฟซบุ๊ก": "on", "เปิดปุ่มเฟสบุ๊ค": "on", "ปิดปุ่มเฟซบุ๊ก": "off", "ปิดปุ่มเฟสบุ๊ค": "off"}.get(_cmd)
-    if _fb_act and getattr(event.source, "user_id", "") in ADMIN_USER_IDS:
+    _fb_act = {"ตั้งค่าเฟซบุ๊กจอง": "link", "ตั้งค่าเฟสบุ๊คจอง": "link", "ตั้งค่าเฟสบุ๊กจอง": "link", "เปิดปุ่มเฟซบุ๊ก": "on", "เปิดปุ่มเฟสบุ๊ค": "on", "เปิดปุ่มเฟสบุ๊ก": "on", "ปิดปุ่มเฟซบุ๊ก": "off", "ปิดปุ่มเฟสบุ๊ค": "off", "ปิดปุ่มเฟสบุ๊ก": "off"}.get(_cmd)
+    if _fb_act and _is_admin_event(event):
         line_bot_api.reply_message(event.reply_token, TextSendMessage(text=_fb_setup(_fb_act)))
         return
     # เมนูคำสั่ง

@@ -466,6 +466,26 @@ class Claim(Chat):
                 mock.patch.object(app.requests, "get", lambda *a, **k: bad), mock.patch.object(app.requests, "post", side_effect=AssertionError):
             self.assertIn("expired", app._fb_setup())
 
+    def test_fb_auto_setup_once_per_token_set(self):
+        n = []
+        with mock.patch.multiple(app, FB_PAGE_TOKEN="a", FB_APP_SECRET="SEC", FB_VERIFY_TOKEN="VER"):
+            with mock.patch.object(app, "_fb_setup", lambda a: n.append(a) or "❌ x"):
+                app._fb_auto_setup(0); app._fb_auto_setup(0)
+            self.assertEqual(n, ["link", "link"])                 # ไม่ผ่าน = ลองใหม่
+            with mock.patch.object(app, "_fb_setup", lambda a: n.append(a) or "✅ เพจ: ร้าน"):
+                app._fb_auto_setup(0); app._fb_auto_setup(0)
+            self.assertEqual(len(n), 3)
+            r = app.app.test_client().get("/fb/status")
+        self.assertEqual((r.get_json()["setup"], r.get_json()["public"]), (["✅ เพจ: ร้าน"], False))
+        self.assertNotIn("SEC", r.get_data(as_text=True))
+        self.assertEqual(app._fb_auto_setup(0), "off")
+
+    def test_admin_group_counts_as_admin(self):
+        with mock.patch.object(app, "ADMIN_USER_IDS", ["Cmgmt"]):
+            self.assertTrue(app._is_admin_event(NS(source=NS(user_id="U1", group_id="Cmgmt"))))
+            self.assertFalse(app._is_admin_event(NS(source=NS(user_id="U1", group_id="Cother"))))
+            self.assertFalse(app._is_admin_event(NS(source=NS(user_id=None))))
+
     def test_try_link_before_public(self):
         self.assertEqual(self.c.fb_event({"sender": {"id": "P8"}, "referral": {"ref": "book"}}), "link")   # m.me/...?ref=book
         self.assertIn(FORM + "/f", self.fb[-1][1])
