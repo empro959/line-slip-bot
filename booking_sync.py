@@ -9,12 +9,14 @@
 """
 import json
 import re
+import threading
 from datetime import datetime, timedelta
 
 from booking_tables import area_of, parse_tables, tidy_place
 
 COLUMNS = ("phone TEXT", "pos_id TEXT", "pos_base TEXT", "loc_base TEXT", "ref TEXT", "bkey TEXT",
-           "cust_told TEXT", "cust_tries INTEGER DEFAULT 0", "pre_n INTEGER")
+           "cust_told TEXT", "cust_tries INTEGER DEFAULT 0", "pre_n INTEGER",
+           "staff_told INTEGER DEFAULT 0", "staff_tries INTEGER DEFAULT 0", "cxl_req TEXT", "cxl_told TEXT")
 STATE = {"PENDING": "P", "CONFIRMED": "C", "CANCELLED": "X"}
 STATUS = {v: k for k, v in STATE.items()}
 QA_PREFIX = "[ชุดทดสอบ QA"
@@ -79,6 +81,7 @@ class BookingSync:
         self.db, self.tz, self.pos_call = db, tz, pos_call
         self.get_meta, self.set_meta, self.dest_group = get_meta, set_meta, dest_group
         self.tell_customer, self.log = tell_customer, log
+        self.lock = threading.RLock()     # รอบเชื่อมทุกนาที กับพนักงานกดการ์ด ห้ามจดแถวเดียวกันพร้อมกัน
 
     def _now(self):
         return datetime.now(self.tz)
@@ -153,6 +156,9 @@ class BookingSync:
         kw = {}
         if (b.get("pre") or 0) != (r.get("pre_n") or 0):
             kw["pre_n"] = b.get("pre") or 0
+        cxl = str(b["cancelReq"]) if b.get("cancelReq") and not b.get("cancelled") else None
+        if cxl != r.get("cxl_req"):
+            kw["cxl_req"] = cxl            # ลูกค้าขอยกเลิกใบที่ยืนยันแล้ว → แจ้งพนักงานในกลุ่ม
         for k, col in (("name", "customer"), ("phone", "phone"), ("note", "note")):
             if k in ch:
                 kw[col] = ch[k] or None
@@ -176,6 +182,14 @@ class BookingSync:
             self._set(r["id"], **kw, pos_id=b["id"], pos_base=_dump(c), loc_base=_dump(keep))
             return True
         return False
+
+    def apply(self, b):
+        """จดผลจาก POS ทันที (หลังพนักงานกดการ์ด/แก้บนเว็บ) ไม่ต้องรอรอบถัดไป"""
+        with self.lock:
+            b = dict(b)
+            if "pre" not in b:
+                b["pre"] = len(b["items"]) if isinstance(b.get("items"), list) else 0
+            return self._apply(b)
 
     @staticmethod
     def _dt(c):
@@ -228,6 +242,10 @@ class BookingSync:
 
     def run_once(self):
         """ส่งของเราก่อน แล้วค่อยรับ — แต่ละขั้นพังแยกกัน"""
+        with self.lock:
+            return self._run()
+
+    def _run(self):
         out = {}
         for name, fn in (("push", self.push), ("pull", self.pull), ("notify", self.notify)):
             try:

@@ -19,12 +19,13 @@ from linebot.exceptions import InvalidSignatureError, LineBotApiError
 from linebot.models import (
     MessageEvent, ImageMessage, TextMessage, TextSendMessage,
     PostbackEvent, TemplateSendMessage, ButtonsTemplate, PostbackAction,
-    LeaveEvent, JoinEvent, UnsendEvent,
+    LeaveEvent, JoinEvent, UnsendEvent, FlexSendMessage,
 )
 from google import genai
 from google.genai import types
 
 import booking_customer
+import booking_staff
 import booking_sync
 import booking_tables
 
@@ -6868,14 +6869,15 @@ _booking_chat = booking_customer.BookingChat(
 
 def _pos_book_call(fn: str, args: list) -> dict:
     """เรียกฟังก์ชันจองใน POS ด้วย role mcp_writer (เรียกได้แค่ฟังก์ชันที่อนุญาต อ่านตารางตรงไม่ได้)"""
-    if fn not in ("bot_booking_put", "bot_bookings_pull"):
+    sig = {"bot_booking_put": "%s::jsonb", "bot_bookings_pull": "%s, %s", "bot_booking_get": "%s"}.get(fn)
+    if not sig:
         raise ValueError(fn)
     import psycopg2 as _pg
     c = _pg.connect(os.environ.get("POS_WRITE_DATABASE_URL", "").strip(), connect_timeout=10,
                     options="-c statement_timeout=15000")
     try:
         with c.cursor() as cur:
-            cur.execute(f"SELECT public.{fn}({'%s::jsonb' if fn == 'bot_booking_put' else '%s, %s'})", tuple(args))
+            cur.execute(f"SELECT public.{fn}({sig})", tuple(args))
             out = cur.fetchone()[0]
         c.commit()
         return out if isinstance(out, dict) else json.loads(out)
@@ -6886,6 +6888,18 @@ def _pos_book_call(fn: str, args: list) -> dict:
 _booking_sync = booking_sync.BookingSync(
     db=_db, tz=TZ, pos_call=_pos_book_call, get_meta=_get_meta, set_meta=_set_meta,
     dest_group=lambda adv: BAR_GROUP_ID if adv else STAFF_GROUP_ID, tell_customer=_booking_chat.tell,
+    log=lambda m: print(m, flush=True))
+
+
+def _book_staff_msgs(m: dict):
+    return FlexSendMessage(alt_text=m["alt"], contents=m["flex"]) if "flex" in m else TextSendMessage(text=m["text"])
+
+
+# การ์ดยืนยันจองในกลุ่มพนักงาน (เจ้านายสั่ง 29/12/69: ไม่มีคนเฝ้า POS ตลอด) · หน้าแก้ไขอยู่บนเว็บ POS เรียก /book/staff ของบอท
+_booking_staff = booking_staff.BookingStaff(
+    db=_db, tz=TZ, pos_call=_pos_book_call, sync=_booking_sync,
+    push=lambda g, ms: _push(g, [_book_staff_msgs(m) for m in ms]),
+    edit_url=BOOK_FORM_URL.replace("#/book", "#/bks") if "#/book" in BOOK_FORM_URL else "", secret=LINE_SECRET or "",
     log=lambda m: print(m, flush=True))
 
 
@@ -6906,6 +6920,7 @@ def _book_health_text() -> str:
             out.append(f"❌ เชื่อม POS ไม่ได้: {str(e)[:80]}")
         bad = [k for k, v in _book_last["res"].items() if str(v).startswith("error")]
         out.append(f"   รอบล่าสุด: {_book_last['at'] or 'ยังไม่ครบรอบแรก'}" + (f" ⚠️ {', '.join(bad)} ไม่สำเร็จ" if bad else ""))
+        out.append(f"{'✅' if STAFF_GROUP_ID else '❌'} แจ้งจองวันนี้ในกลุ่ม staff · {'✅' if BAR_GROUP_ID else '❌'} แจ้งจองล่วงหน้าในกลุ่มบาร์น้ำ")
     miss = [n for n, v in (("FB_PAGE_TOKEN", FB_PAGE_TOKEN), ("FB_APP_SECRET", FB_APP_SECRET),
                            ("FB_VERIFY_TOKEN", FB_VERIFY_TOKEN)) if not v]
     if miss:
@@ -6929,6 +6944,11 @@ def _booking_sync_loop():
     while True:
         time.sleep(1800 if _in_deep_quiet() else BOOK_SYNC_SEC)
         r = _booking_sync.run_once()
+        if not _in_deep_quiet():       # ดึก–เช้าไม่ปลุกพนักงาน รอบแรกหลังพ้นช่วงเงียบค่อยแจ้ง
+            try:
+                r["staff"] = _booking_staff.announce()
+            except Exception as e:
+                r["staff"] = f"error: {str(e)[:150]}"
         _book_last.update(at=datetime.now(TZ).strftime("%d/%m %H:%M:%S"), res=r)
         if any(r.values()):
             print(f"[book-sync] {r}", flush=True)
@@ -7157,6 +7177,33 @@ def maybe_send_inbound_canary():
     _inbound_canary_date = today
     _set_meta("last_inbound_canary_date", today)
     print(f"[canary] done {today} ({ok}/{len(WEBHOOK_FORWARD_URLS)} ปลายทาง)", flush=True)
+
+
+def _book_staff_json(d, code=200):
+    r = app.response_class(json.dumps(d, ensure_ascii=False), status=code, mimetype="application/json")
+    r.headers["Access-Control-Allow-Origin"] = "/".join(BOOK_FORM_URL.split("/")[:3])   # หน้าเว็บ POS ที่เดียว
+    r.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+@app.route("/book/staff", methods=["POST", "OPTIONS"])
+def book_staff_api():
+    """หน้าแก้ไขการจองของพนักงาน (เปิดจากปุ่มในการ์ด) · รหัสในลิงก์เซ็นด้วย LINE_SECRET · ส่งรหัสใน body ไม่ค้างใน log"""
+    if not (BOOK_SYNC and BOOK_FORM_URL):
+        abort(404)
+    if request.method == "OPTIONS":
+        return _book_staff_json({})
+    if (request.content_length or 0) > 20000:
+        return _book_staff_json({"ok": False, "error": "ข้อมูลยาวเกินไป"}, 413)
+    p = request.get_json(silent=True)
+    if not isinstance(p, dict):
+        return _book_staff_json({"ok": False, "error": "คำสั่งไม่ถูกต้อง"}, 400)
+    try:
+        return _book_staff_json(_booking_staff.save(p.get("k"), p) if p.get("act") else _booking_staff.view(p.get("k")))
+    except Exception as e:
+        print(f"[book-staff] หน้าแก้ไข: {str(e)[:150]}", flush=True)
+        return _book_staff_json({"ok": False, "error": "ต่อระบบ POS ไม่ได้ ลองใหม่อีกครั้ง"}, 503)
 
 
 @app.route("/fb/webhook", methods=["GET"])
@@ -8792,6 +8839,20 @@ def handle_postback(event):
             handle_reservation_confirm(event, resv_id)
         except Exception as e:
             print(f"[resv] confirm error: {e}", flush=True)
+    elif action == "bkst":            # การ์ดคำขอจองจากฟอร์มลูกค้า: ยืนยัน/ปฏิเสธ/มัดจำ/ลูกค้าขอยกเลิก
+        try:
+            act, resv_id = parts[1], int(parts[2])
+        except (IndexError, ValueError):
+            return
+        try:
+            if not _booking_staff.allowed(resv_id, pb_group):
+                print(f"[book-staff] กดจากนอกกลุ่มที่แจ้ง จอง #{resv_id} — ข้าม", flush=True)
+                return
+            m = _booking_staff.press(act, resv_id, get_display_name(event.source))
+            if m:
+                line_bot_api.reply_message(event.reply_token, _book_staff_msgs(m))
+        except Exception as e:
+            print(f"[book-staff] postback error: {e}", flush=True)
     elif action == "reset_today":
         if not _postback_once(f"pb:{data}"):
             _already(); return

@@ -143,7 +143,7 @@ class PgPos(FakePos):
             raise ConnectionError("POS ล่ม")
         self.q("set role mcp_writer")
         try:
-            return self.q(f"select public.{fn}({'%s::jsonb' if fn == 'bot_booking_put' else '%s, %s'})", *args)
+            return self.q(f"select public.{fn}({ {'bot_booking_put': '%s::jsonb', 'bot_booking_get': '%s'}.get(fn, '%s, %s') })", *args)
         finally:
             self.q("reset role")
 
