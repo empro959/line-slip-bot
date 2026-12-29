@@ -56,7 +56,7 @@ def fb_signature_ok(secret: str, body: bytes, header: str) -> bool:
 
 class BookingChat:
     def __init__(self, db, form_url, send_line=None, send_fb=None, shop_phone="", fb_skip=("จองโต๊ะ",),
-                 fb_testers=(), fb_quiet_sec=12 * 3600, now=time.time, log=print, refresh=None, fb_answer=True, fb_public=lambda: True):
+                 fb_testers=(), fb_quiet_sec=12 * 3600, now=time.time, log=print, refresh=None, fb_answer=True, fb_public=lambda: True, fb_app_id=""):
         """send_line(uid, text) · send_fb(psid, text) → โยน error ถ้าส่งไม่ได้
         fb_skip = ข้อความของปุ่มสำเร็จรูป (แบบ ก) ที่ Meta ตอบให้แล้ว บอทไม่ตอบซ้ำ
         refresh() = ไปรับการจองล่าสุดจาก POS เดี๋ยวนี้ (ลูกค้ากดปุ่มเร็วกว่ารอบเชื่อม)
@@ -68,6 +68,7 @@ class BookingChat:
         self.fb_testers, self.fb_quiet_sec = set(fb_testers), fb_quiet_sec
         self.now, self.log = now, log
         self.refresh, self.fb_answer = refresh, fb_answer
+        self.fb_app_id = str(fb_app_id or "")
         self.fb_public = fb_public      # แอป Meta เผยแพร่แล้วหรือยัง · ยัง = ลูกค้าไม่เห็นปุ่ม Messenger
 
     @staticmethod
@@ -176,7 +177,8 @@ class BookingChat:
         if msg.get("is_echo"):
             # ข้อความที่เพจส่งออก: มีลิงก์ฟอร์ม = บอท/ปุ่มสำเร็จรูปส่ง · นอกนั้น = พนักงานตอบเอง → บอทหยุด
             psid = (ev.get("recipient") or {}).get("id")
-            if not psid or not self.form_url or self.form_url in text or msg.get("metadata") == "syp4-book":
+            if not psid or not self.form_url or self.form_url in text or msg.get("metadata") == "syp4-book" \
+                    or (self.fb_app_id and str(msg.get("app_id") or "") == self.fb_app_id):
                 return "own"
             self._mute(psid)
             return "muted"
@@ -184,7 +186,8 @@ class BookingChat:
         if not psid or not text or not self.form_url:
             return "ignore"
         self._do("UPDATE booking_links SET last_in=? WHERE channel='fb' AND uid=?", (self.now(), psid))
-        if standby or not self.fb_answer:
+        cmd = is_book_command(text)          # 'จองโต๊ะ' ลอยๆ = ขอลิงก์ชัดเจน ตอบเสมอ แม้พนักงาน/AI ของ Meta คุยอยู่
+        if not self.fb_answer or (standby and not cmd):
             return "listen"
         if self.fb_testers and psid not in self.fb_testers:
             return "not-tester"
@@ -193,7 +196,7 @@ class BookingChat:
         if not wants_booking(text):
             return "ignore"
         r = self._one("SELECT MAX(muted_until) m FROM booking_links WHERE channel='fb' AND uid=?", (psid,))
-        if r and (r["m"] or 0) > self.now():
+        if r and (r["m"] or 0) > self.now() and not cmd:
             return "staff"
         self.send_fb(psid, self.link_text(self.link_for("fb", psid)))
         return "link"

@@ -486,6 +486,35 @@ class Claim(Chat):
             self.assertFalse(app._is_admin_event(NS(source=NS(user_id="U1", group_id="Cother"))))
             self.assertFalse(app._is_admin_event(NS(source=NS(user_id=None))))
 
+    def test_plain_book_command_always_answered(self):
+        self.c.fb_skip = set()
+        self.c.fb_event({"recipient": {"id": "P1"}, "message": {"is_echo": True, "text": "กี่ท่านครับ"}})   # พนักงานเพิ่งตอบ
+        self.assertEqual(self.msg("ขอจองโต๊ะ 4 คน"), "staff")
+        for t in ("จอง", "จองโต๊ะ"):
+            self.assertEqual(self.msg(t), "link", t)
+        ev = {"sender": {"id": "P1"}, "message": {"text": "จองโต๊ะ"}}
+        self.assertEqual(self.c.fb_event(ev, True), "link")
+        self.assertEqual(self.c.fb_event({"sender": {"id": "P1"}, "message": {"text": "อยากจอง 5 คน"}}, True), "listen")
+        self.c.fb_app_id = "77"
+        self.assertEqual(self.c.fb_event({"recipient": {"id": "P2"}, "message": {"is_echo": True, "app_id": 77}}), "own")
+
+    def test_fb_link_sent_as_button_with_fallback(self):
+        sent, code = [], [200]
+        def post(url, json, **k):
+            sent.append(json["message"])
+            return NS(status_code=code[0] if "attachment" in json["message"] else 200, text="x")
+        with mock.patch.object(app, "BOOK_FORM_URL", FORM), mock.patch.object(app.requests, "post", post):
+            text = self.c.link_text(FORM + "/f" + "a" * 16)
+            app._fb_send("P1", text)
+            p = sent[0]["attachment"]["payload"]
+            self.assertEqual((p["buttons"][0]["title"], p["buttons"][0]["url"]), ("จองโต๊ะ", FORM + "/f" + "a" * 16))
+            self.assertNotIn("http", p["text"])
+            code[0] = 400
+            app._fb_send("P1", text)
+            self.assertEqual(sent[-1]["text"], text)
+            app._fb_send("P1", "ยืนยันแล้ว")
+            self.assertEqual(sent[-1]["text"], "ยืนยันแล้ว")
+
     def test_try_link_before_public(self):
         self.assertEqual(self.c.fb_event({"sender": {"id": "P8"}, "referral": {"ref": "book"}}), "link")   # m.me/...?ref=book
         self.assertIn(FORM + "/f", self.fb[-1][1])

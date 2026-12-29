@@ -74,9 +74,9 @@ class E2E(Base):
                            "message": {"id": mid, "type": "text", "text": text}}]}).encode()
         return self.cl.post("/callback", data=body, headers={"X-Line-Signature": base64.b64encode(hmac.new(secret.encode(), body, hashlib.sha256).digest()).decode()})
 
-    def fb_says(self, text, psid="PS1", mid="m1", echo=False):
+    def fb_says(self, text, psid="PS1", mid="m1", echo=False, **more):
         a, b = ({"id": "PAGE"}, {"id": psid}) if echo else ({"id": psid}, {"id": "PAGE"})
-        body = json.dumps({"object": "page", "entry": [{"messaging": [{"sender": a, "recipient": b, "message": {"mid": mid, "text": text, **({"is_echo": True} if echo else {})}}]}]}).encode()
+        body = json.dumps({"object": "page", "entry": [{"messaging": [{"sender": a, "recipient": b, "message": {"mid": mid, **({"text": text} if text else {}), **({"is_echo": True} if echo else {}), **more}}]}]}).encode()
         r = self.cl.post("/fb/webhook", data=body, content_type="application/json", headers={"X-Hub-Signature-256": "sha256=" + hmac.new(FBSEC.encode(), body, hashlib.sha256).hexdigest()})
         time.sleep(0.25)
         return r
@@ -124,9 +124,9 @@ class E2E(Base):
         self.assertEqual((path, body["recipient"]["id"], auth), ("/me/messages", "PS1", "Bearer PT"))
         n = len(Api.got)
         self.fb_says("ขอจองโต๊ะ 4 คนพรุ่งนี้ค่ะ")          # Meta ส่งซ้ำ
-        self.fb_says(body["message"]["text"], mid="m2", echo=True)
+        self.fb_says(None, mid="m2", echo=True, app_id=int(app.FB_APP_ID), attachments=[{"type": "template"}])     # ปุ่มที่บอทส่งเอง ไม่ใช่พนักงานตอบ
         self.assertEqual(len(Api.got), n)
-        key = self.book(self.ref(body["message"]["text"]), "A2")
+        key = self.book(self.ref(json.dumps(body["message"])), "A2")
         self.sync.run_once()
         self.confirm(key)
         self.sync.run_once()
@@ -137,7 +137,7 @@ class E2E(Base):
         self.line_says("จองโต๊ะ", mid="5")
         a = self.ref(Api.got[-1][1]["messages"][0]["text"])
         self.fb_says("ขอจองโต๊ะค่ะ พรุ่งนี้", mid="m9")
-        b = self.ref(Api.got[-1][1]["message"]["text"])
+        b = self.ref(json.dumps(Api.got[-1][1]["message"]))
         self.book(a, "B4-B6")
         r = self.pos.q("select book_request(%s::jsonb)", json.dumps({"name": "x", "phone": "0899999999", "date": self.d1, "time": "12:00", "guests": 2, "tables": "B5", "consent": True, "ref": b}))
         self.assertFalse(r["ok"])

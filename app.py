@@ -6852,11 +6852,24 @@ FB_APP_ID = os.environ.get("FB_APP_ID", "1509136978073060").strip()      # แ�
 FB_GRAPH = os.environ.get("FB_GRAPH", "https://graph.facebook.com/v23.0").rstrip("/")
 
 
+def _fb_message(text: str) -> dict:
+    """ข้อความที่มีลิงก์ฟอร์มจอง → ปุ่ม 'จองโต๊ะ' ให้กดแทนลิงก์ยาว · อย่างอื่นเป็นข้อความธรรมดา"""
+    m = re.search(r"\n?" + re.escape(BOOK_FORM_URL) + r"/f[0-9a-f]{16}(?=\s|$)", text) if BOOK_FORM_URL else None
+    if not m:
+        return {"text": text}
+    body = (text[:m.start()] + text[m.end():]).replace("ได้ที่ลิงก์นี้ค่ะ", "ได้เลยค่ะ กดปุ่มด้านล่าง")
+    return {"attachment": {"type": "template", "payload": {"template_type": "button", "text": body.strip()[:640],
+            "buttons": [{"type": "web_url", "title": "จองโต๊ะ", "url": m.group(0).strip()}]}}}
+
+
 def _fb_send(psid: str, text: str):
-    r = requests.post(f"{FB_GRAPH}/me/messages", timeout=15,
-                      headers={"Authorization": f"Bearer {FB_PAGE_TOKEN}"},
-                      json={"recipient": {"id": psid}, "messaging_type": "RESPONSE",
-                            "message": {"text": text, "metadata": "syp4-book"}})
+    def post(message):
+        return requests.post(f"{FB_GRAPH}/me/messages", timeout=15, headers={"Authorization": f"Bearer {FB_PAGE_TOKEN}"},
+                             json={"recipient": {"id": psid}, "messaging_type": "RESPONSE", "message": {**message, "metadata": "syp4-book"}})
+    msg = _fb_message(text)
+    r = post(msg)
+    if r.status_code != 200 and "attachment" in msg:
+        r = post({"text": text})             # ปุ่มใช้ไม่ได้ → ส่งเป็นลิงก์แบบเดิม
     if r.status_code != 200:
         raise RuntimeError(f"Messenger HTTP {r.status_code}: {r.text[:150]}")
 
@@ -6864,9 +6877,9 @@ def _fb_send(psid: str, text: str):
 _booking_chat = booking_customer.BookingChat(
     db=_db, form_url=BOOK_FORM_URL, send_line=lambda uid, text: _push(uid, TextSendMessage(text=text)),
     send_fb=_fb_send if FB_PAGE_TOKEN else None, shop_phone=os.environ.get("SHOP_PHONE", "").strip(),
-    fb_skip=[x.strip() for x in os.environ.get("FB_FAQ_TEXT", "จองโต๊ะ").split(",")],
+    fb_skip=[x.strip() for x in os.environ.get("FB_FAQ_TEXT", "").split(",")],
     fb_testers=[x.strip() for x in os.environ.get("FB_TESTERS", "").split(",") if x.strip()],
-    fb_answer=os.environ.get("FB_ANSWER", "").strip() == "1",      # ปิดไว้: เพจใช้ AI ของ Meta ตอบแชทอยู่ บอทส่งแค่ผลการจอง
+    fb_answer=os.environ.get("FB_ANSWER", "1").strip() != "0", fb_app_id=FB_APP_ID,      # เจ้านายแจ้ง 29/12/69 18:34 พิมพ์จองแล้วเงียบ (AI ของ Meta ไม่ตอบ) → บอทตอบเรื่องจองเอง
     refresh=lambda: _booking_sync.run_once() if BOOK_SYNC else None, fb_public=lambda: _get_meta("fb_book_public") == "1")
 
 
