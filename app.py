@@ -6938,11 +6938,17 @@ def _book_health_text() -> str:
     return "\n".join(out)
 
 
+_book_wake = threading.Event()      # มีคนจอง/กดการ์ด → ทำรอบเชื่อมทันที ไม่รอครบนาที (เจ้านายแจ้ง 29/12/69 ว่าดีเลย์)
+BOOK_WAKE_GAP = 2                   # วินาทีขั้นต่ำระหว่างรอบ กันคนยิงถี่แล้วกวน POS
+
+
 def _booking_sync_loop():
     if not (BOOK_SYNC and os.environ.get("POS_WRITE_DATABASE_URL", "").strip()):
         return
     while True:
-        time.sleep(1800 if _in_deep_quiet() else BOOK_SYNC_SEC)
+        _book_wake.wait(1800 if _in_deep_quiet() else BOOK_SYNC_SEC)
+        time.sleep(BOOK_WAKE_GAP if _book_wake.is_set() else 0)
+        _book_wake.clear()             # เคลียร์ก่อนทำ: ใครกดระหว่างทำ = ได้อีกรอบ ไม่ตกหล่น
         r = _booking_sync.run_once()
         if not _in_deep_quiet():       # ดึก–เช้าไม่ปลุกพนักงาน รอบแรกหลังพ้นช่วงเงียบค่อยแจ้ง
             try:
@@ -7187,6 +7193,15 @@ def _book_staff_json(d, code=200):
     return r
 
 
+@app.route("/book/poke", methods=["POST"])
+def book_poke():
+    """ฟอร์มลูกค้าส่งคำขอ/ยกเลิกเสร็จ → สะกิดให้บอทไปรับจาก POS ทันที · ไม่รับข้อมูลใดๆ จึงไม่ต้องมีรหัส"""
+    if not BOOK_SYNC:
+        abort(404)
+    _book_wake.set()
+    return "", 204
+
+
 @app.route("/book/staff", methods=["POST", "OPTIONS"])
 def book_staff_api():
     """หน้าแก้ไขการจองของพนักงาน (เปิดจากปุ่มในการ์ด) · รหัสในลิงก์เซ็นด้วย LINE_SECRET · ส่งรหัสใน body ไม่ค้างใน log"""
@@ -7200,7 +7215,10 @@ def book_staff_api():
     if not isinstance(p, dict):
         return _book_staff_json({"ok": False, "error": "คำสั่งไม่ถูกต้อง"}, 400)
     try:
-        return _book_staff_json(_booking_staff.save(p.get("k"), p) if p.get("act") else _booking_staff.view(p.get("k")))
+        out = _booking_staff.save(p.get("k"), p) if p.get("act") else _booking_staff.view(p.get("k"))
+        if p.get("act") and out.get("ok"):
+            _book_wake.set()
+        return _book_staff_json(out)
     except Exception as e:
         print(f"[book-staff] หน้าแก้ไข: {str(e)[:150]}", flush=True)
         return _book_staff_json({"ok": False, "error": "ต่อระบบ POS ไม่ได้ ลองใหม่อีกครั้ง"}, 503)
@@ -8853,6 +8871,7 @@ def handle_postback(event):
                 line_bot_api.reply_message(event.reply_token, _book_staff_msgs(m))
         except Exception as e:
             print(f"[book-staff] postback error: {e}", flush=True)
+        _book_wake.set()              # ส่งข้อความบอกลูกค้าเลย
     elif action == "reset_today":
         if not _postback_once(f"pb:{data}"):
             _already(); return

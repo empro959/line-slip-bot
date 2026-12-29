@@ -208,6 +208,27 @@ class Staff(Base):
                 app.handle_postback(ev("Gbar"))
                 self.assertIn("ยืนยันการจองแล้ว โดย ดอย", api.reply_message.call_args[0][1].text)
 
+    def test_loop_runs_at_once_when_poked(self):
+        """เจ้าของแจ้งว่าดีเลย์: เดิมรอครบ 60 วินาทีทุกขั้น"""
+        import threading, time  # noqa: E401
+        runs, hit = [], threading.Event()
+
+        def run():
+            runs.append(time.time()); hit.set()
+            if len(runs) >= 2:
+                raise SystemExit
+            return {}
+        with mock.patch.multiple(app, BOOK_SYNC=True, BOOK_SYNC_SEC=60, BOOK_WAKE_GAP=0.05, _booking_sync=NS(run_once=run), _booking_staff=self.f,
+                                 _in_deep_quiet=lambda: False), mock.patch.dict(os.environ, {"POS_WRITE_DATABASE_URL": "x"}):
+            app._book_wake.clear()
+            t = threading.Thread(target=app._booking_sync_loop, daemon=True); t.start()
+            for n in (1, 2):
+                t0 = time.time(); hit.clear()
+                self.assertEqual(app.app.test_client().post("/book/poke").status_code, 204)
+                self.assertTrue(hit.wait(3)); self.assertLess(time.time() - t0, 2); self.assertEqual(len(runs), n)
+            t.join(2)
+        app._book_wake.clear()
+
 
 if __name__ == "__main__":
     unittest.main()
