@@ -56,7 +56,7 @@ def fb_signature_ok(secret: str, body: bytes, header: str) -> bool:
 
 class BookingChat:
     def __init__(self, db, form_url, send_line=None, send_fb=None, shop_phone="", fb_skip=("จองโต๊ะ",),
-                 fb_testers=(), fb_quiet_sec=12 * 3600, now=time.time, log=print, refresh=None, fb_answer=True):
+                 fb_testers=(), fb_quiet_sec=12 * 3600, now=time.time, log=print, refresh=None, fb_answer=True, fb_public=lambda: True):
         """send_line(uid, text) · send_fb(psid, text) → โยน error ถ้าส่งไม่ได้
         fb_skip = ข้อความของปุ่มสำเร็จรูป (แบบ ก) ที่ Meta ตอบให้แล้ว บอทไม่ตอบซ้ำ
         refresh() = ไปรับการจองล่าสุดจาก POS เดี๋ยวนี้ (ลูกค้ากดปุ่มเร็วกว่ารอบเชื่อม)
@@ -68,6 +68,7 @@ class BookingChat:
         self.fb_testers, self.fb_quiet_sec = set(fb_testers), fb_quiet_sec
         self.now, self.log = now, log
         self.refresh, self.fb_answer = refresh, fb_answer
+        self.fb_public = fb_public      # แอป Meta เผยแพร่แล้วหรือยัง · ยัง = ลูกค้าไม่เห็นปุ่ม Messenger
 
     @staticmethod
     def _norm(s):
@@ -142,7 +143,7 @@ class BookingChat:
         r = self._one("SELECT ref FROM reservations WHERE bkey=? LIMIT 1", (key,))
         ch = self.chat_of(r["ref"]) if r else None
         return {"ok": True, "ready": bool(r), "linked": ch, "ref": r["ref"] if ch else None, "code": key[:CLAIM_LEN],
-                "fb": bool(self.send_fb and not self.fb_testers)}
+                "fb": bool(self.send_fb and not self.fb_testers and self.fb_public())}
 
     # ── LINE ──
     def line_reply(self, uid, text):
@@ -167,7 +168,7 @@ class BookingChat:
             if code:
                 self.send_fb(who, self.claim("fb", who, code))
                 return "claim"
-            if (ev.get("postback") or {}).get("payload") == FB_BOOK and not (self.fb_testers and who not in self.fb_testers):
+            if FB_BOOK in ((ev.get("postback") or {}).get("payload"), rf) and not (self.fb_testers and who not in self.fb_testers):
                 # ปุ่ม 'จองโต๊ะ' ในแชท (คำถามเริ่มแชท/เมนู): ลูกค้ากดเองชัดเจน ตอบเสมอแม้ AI ของ Meta ตอบแชทอยู่ · ลิงก์ผูกแชทนี้ ผลจึงกลับมาเอง
                 self.send_fb(who, self.link_text(self.link_for("fb", who)))
                 self._do("UPDATE booking_links SET last_in=? WHERE channel='fb' AND uid=?", (self.now(), who))

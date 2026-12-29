@@ -429,16 +429,34 @@ class Claim(Chat):
         self.assertEqual((len(self.fb), self.fb[-1][0]), (n + 1, "P5"))
         self.assertEqual(self.c.fb_event({"sender": {"id": "P5"}, "postback": {"payload": "start"}}), "ignore")
 
-    def test_fb_setup_command(self):
-        calls = []
-        def post(url, headers, json, timeout):
-            calls.append((url.rsplit("/", 1)[1], json))
-            return NS(status_code=200)
+    def test_fb_buttons_hidden_until_turned_on(self):
+        calls, code = [], [200]
+        def rq(how):
+            def f(url, headers, json, timeout):
+                calls.append((how, url.rsplit("/", 1)[1], json))
+                return NS(status_code=code[0], json=lambda: {"error": {"message": "bad"}})
+            return f
         self.assertIn("ไม่ครบ", app._fb_setup())
-        with mock.patch.multiple(app, FB_PAGE_TOKEN="t", FB_APP_SECRET="s", FB_VERIFY_TOKEN="v"), mock.patch.object(app.requests, "post", post):
-            out = app._fb_setup()
-        self.assertEqual((out.count("✅"), [c[0] for c in calls]), (4, ["subscribed_apps"] + ["messenger_profile"] * 3))
-        self.assertNotIn("Bearer", out)
+        self.c.fb_public = lambda: app._get_meta("fb_book_public") == "1"
+        see = lambda: self.c.link_state(self.KEY)["fb"]
+        with mock.patch.multiple(app, FB_PAGE_TOKEN="t", FB_APP_SECRET="s", FB_VERIFY_TOKEN="v"), \
+                mock.patch.object(app.requests, "post", rq("post")), mock.patch.object(app.requests, "delete", rq("delete")):
+            self.assertEqual(app._fb_setup().count("✅"), 2)
+            self.assertNotIn("จองโต๊ะ", str(calls))               # ผูกเพจแล้วลูกค้ายังไม่เห็นปุ่ม
+            self.assertFalse(see())
+            code[0] = 400
+            self.assertIn("bad", app._fb_setup("on"))
+            self.assertFalse(see())
+            code[0] = 200
+            self.assertEqual(app._fb_setup("on").count("✅"), 3)
+            self.assertTrue(see())
+            app._fb_setup("off")
+            self.assertEqual(calls[-1][0], "delete")
+            self.assertFalse(see())
+
+    def test_try_link_before_public(self):
+        self.assertEqual(self.c.fb_event({"sender": {"id": "P8"}, "referral": {"ref": "book"}}), "link")   # m.me/...?ref=book
+        self.assertIn(FORM + "/f", self.fb[-1][1])
 
     def test_owner_can_claim_too(self):
         self.add()

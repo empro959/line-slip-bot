@@ -6866,24 +6866,33 @@ _booking_chat = booking_customer.BookingChat(
     fb_skip=[x.strip() for x in os.environ.get("FB_FAQ_TEXT", "จองโต๊ะ").split(",")],
     fb_testers=[x.strip() for x in os.environ.get("FB_TESTERS", "").split(",") if x.strip()],
     fb_answer=os.environ.get("FB_ANSWER", "").strip() == "1",      # ปิดไว้: เพจใช้ AI ของ Meta ตอบแชทอยู่ บอทส่งแค่ผลการจอง
-    refresh=lambda: _booking_sync.run_once() if BOOK_SYNC else None)
+    refresh=lambda: _booking_sync.run_once() if BOOK_SYNC else None, fb_public=lambda: _get_meta("fb_book_public") == "1")
 
 
-def _fb_setup() -> str:
-    """แอดมินพิมพ์ 'ตั้งค่าเฟซบุ๊กจอง' หลังใส่รหัสใน Render → ผูกแอปกับเพจให้ครบในครั้งเดียว (ทำซ้ำได้)"""
+def _fb_setup(action: str = "link") -> str:
+    """คำสั่งแอดมินใน LINE (ทำซ้ำได้): link = ผูกแอปกับเพจ · on/off = โชว์/ซ่อนปุ่มจองใน Messenger ให้ลูกค้า (เปิดหลังแอป Meta เผยแพร่แล้วเท่านั้น)"""
     if not (FB_PAGE_TOKEN and FB_APP_SECRET and FB_VERIFY_TOKEN):
         return "ยังใส่รหัส Facebook ใน Render ไม่ครบ พิมพ์ เช็คระบบจอง เพื่อดูว่าขาดตัวไหน"
-    h, out = {"Authorization": f"Bearer {FB_PAGE_TOKEN}"}, []
-    for name, path, body in (("รับเหตุการณ์จากเพจ", "subscribed_apps", {"subscribed_fields": "messages,message_echoes,messaging_postbacks,messaging_referrals,standby"}),
-                             ("ปุ่มเริ่มต้นใช้งาน", "messenger_profile", {"get_started": {"payload": "start"}}),
-                             ("ปุ่มจองโต๊ะตอนเปิดแชทใหม่", "messenger_profile", {"ice_breakers": [{"locale": "default", "call_to_actions": [{"question": "จองโต๊ะ", "payload": booking_customer.FB_BOOK}]}]}),
-                             ("ปุ่มจองโต๊ะในเมนูแชท", "messenger_profile", {"persistent_menu": [{"locale": "default", "composer_input_disabled": False, "call_to_actions": [
-                                 {"type": "postback", "title": "จองโต๊ะ", "payload": booking_customer.FB_BOOK}]}]})):
+    prof, pay = "messenger_profile", booking_customer.FB_BOOK
+    steps = {"link": [("รับเหตุการณ์จากเพจ", "post", "subscribed_apps", {"subscribed_fields": "messages,message_echoes,messaging_postbacks,messaging_referrals,standby"}),
+                      ("ปุ่มเริ่มต้นใช้งาน", "post", prof, {"get_started": {"payload": "start"}})],
+             "on": [("ปุ่มจองโต๊ะตอนเปิดแชทใหม่", "post", prof, {"ice_breakers": [{"locale": "default", "call_to_actions": [{"question": "จองโต๊ะ", "payload": pay}]}]}),
+                    ("ปุ่มจองโต๊ะในเมนูแชท", "post", prof, {"persistent_menu": [{"locale": "default", "composer_input_disabled": False, "call_to_actions": [
+                        {"type": "postback", "title": "จองโต๊ะ", "payload": pay}]}]})],
+             "off": [("เอาปุ่มจองโต๊ะออกจากแชท", "delete", prof, {"fields": ["ice_breakers", "persistent_menu"]})]}[action]
+    h, out, good = {"Authorization": f"Bearer {FB_PAGE_TOKEN}"}, [], True
+    for name, how, path, body in steps:
         try:
-            r = requests.post(f"{FB_GRAPH}/me/{path}", headers=h, json=body, timeout=15)
-            out.append(f"✅ {name}" if r.status_code == 200 else f"❌ {name}: {((r.json().get('error') or {}).get('message') or r.status_code)}"[:200])
+            r = getattr(requests, how)(f"{FB_GRAPH}/me/{path}", headers=h, json=body, timeout=15)
+            ok = r.status_code == 200
+            out.append(f"✅ {name}" if ok else f"❌ {name}: {((r.json().get('error') or {}).get('message') or r.status_code)}"[:200])
         except Exception as e:
+            ok = False
             out.append(f"❌ {name}: {type(e).__name__}")
+        good = good and ok
+    if action == "off" or (action == "on" and good):
+        _set_meta("fb_book_public", "1" if action == "on" else "0")
+        out.append("✅ ลูกค้าเห็นปุ่มรับผลทาง Messenger แล้ว" if action == "on" else "✅ ซ่อนปุ่มรับผลทาง Messenger แล้ว")
     return "\n".join(out)
 
 
@@ -6954,6 +6963,7 @@ def _book_health_text() -> str:
         except Exception as e:
             out.append(f"❌ Facebook ต่อไม่ได้: {type(e).__name__}")
         out.append("   " + ("บอทตอบแชทเรื่องจองเอง" if _booking_chat.fb_answer else "ส่งแค่ผลการจอง (AI ของ Meta ตอบแชท)"))
+        out.append("   ปุ่มจองใน Messenger: " + ("ลูกค้าเห็นแล้ว" if _get_meta("fb_book_public") == "1" else "ยังซ่อนจากลูกค้า"))
         if _booking_chat.fb_testers:
             out.append(f"   โหมดทดลอง: ตอบเฉพาะทีมร้าน {len(_booking_chat.fb_testers)} คน")
     return "\n".join(out)
@@ -8474,8 +8484,9 @@ def handle_text(event):
     if _cmd in ("เช็คระบบจอง", "เช็กระบบจอง") and getattr(event.source, "user_id", "") in ADMIN_USER_IDS:
         line_bot_api.reply_message(event.reply_token, TextSendMessage(text=_book_health_text()))
         return
-    if _cmd in ("ตั้งค่าเฟซบุ๊กจอง", "ตั้งค่าเฟสบุ๊คจอง", "ตั้งค่าfacebookจอง") and getattr(event.source, "user_id", "") in ADMIN_USER_IDS:
-        line_bot_api.reply_message(event.reply_token, TextSendMessage(text=_fb_setup()))
+    _fb_act = {"ตั้งค่าเฟซบุ๊กจอง": "link", "ตั้งค่าเฟสบุ๊คจอง": "link", "เปิดปุ่มเฟซบุ๊ก": "on", "เปิดปุ่มเฟสบุ๊ค": "on", "ปิดปุ่มเฟซบุ๊ก": "off", "ปิดปุ่มเฟสบุ๊ค": "off"}.get(_cmd)
+    if _fb_act and getattr(event.source, "user_id", "") in ADMIN_USER_IDS:
+        line_bot_api.reply_message(event.reply_token, TextSendMessage(text=_fb_setup(_fb_act)))
         return
     # เมนูคำสั่ง
     if _cmd in ("help", "คำสั่ง", "ช่วยเหลือ", "เมนู", "menu", "คำสั่งบอท"):
