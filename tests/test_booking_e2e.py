@@ -17,6 +17,7 @@ from unittest import mock
 import test_payable  # noqa: F401
 import app
 import booking_customer as bc
+from booking_tables import parse_tables
 import booking_sync as bs
 from test_booking import FORM, Base, PgPos
 
@@ -82,7 +83,7 @@ class E2E(Base):
         return r
 
     def book(self, ref, table):
-        r = self.pos.q("select book_request(%s::jsonb)", json.dumps({"name": "คุณลูกค้า", "phone": "0812345678", "date": self.d1, "time": "19:00", "guests": 4,
+        r = self.pos.q("select book_request(%s::jsonb)", json.dumps({"name": "คุณลูกค้า", "phone": "0812345678", "date": self.d1, "time": "19:00", "guests": 4 * len(parse_tables(table)),   # โต๊ะละ 4 คน
                        "tables": table, "consent": True, "ref": ref, "items": [{"itemId": self.pos.q("select book_menu()->'menu'->0->>'id'"), "qty": 2, "v": 0, "c": self.pos.q("select book_menu()->'menu'->0->'choices'->>0")}]}))
         self.assertTrue(r["ok"], r)
         return r["key"]

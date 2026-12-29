@@ -45,6 +45,21 @@ def _phone(p) -> str:
     return f"{p[:3]}-{p[3:6]}-{p[6:]}" if len(p) == 10 else p
 
 
+SEAT = 4      # 1 โต๊ะนั่งได้ 4 คน (เจ้านายสั่ง 29/12/69 20:02 · ทุกโต๊ะเท่ากัน)
+
+
+def seat_check(b) -> str:
+    """จำนวนโต๊ะไม่พอดีกับคน → ข้อความเตือน · พอดี/ขอแบบโซน/ไม่ระบุ → '' """
+    from booking_tables import parse_tables
+    n, g = len(parse_tables(b.get("tables") or "")), _num(b.get("guests"))
+    if not n or g < 1:
+        return ""
+    need = -(-g // SEAT)
+    if n == need:
+        return ""
+    return f"⚠️ {g} คน {'ต้องใช้' if n < need else 'ใช้ได้'} {need} โต๊ะ (โต๊ะละ {SEAT} คน) · เลือกไว้ {n}"
+
+
 def place(b) -> str:
     return b.get("tables") or b.get("zone") or "ให้ร้านเลือกให้"
 
@@ -122,6 +137,8 @@ class BookingStaff:
             if k == "โทร":
                 val.update(color="#17508F", decoration="underline", action={"type": "uri", "label": "โทร", "uri": "tel:" + re.sub(r"\D", "", b["phone"])})
             body.append({"type": "box", "layout": "baseline", "contents": [_t(k, size="sm", color=GREY, flex=2), val]})
+        if seat_check(b):
+            body.append(_t(seat_check(b), weight="bold", color=RED, size="sm"))
         dep = _num(b.get("deposit"))
         if dep:
             body.append(_t(f"มัดจำ {_money(dep)} · {'รับแล้ว' if b.get('depositPaid') else 'ยังไม่ได้รับ'}", weight="bold",

@@ -118,6 +118,13 @@ class Staff(Base):
         self.sync.run_once()
         self.assertEqual(self.told[0][0], "U9")
 
+    def test_card_warns_when_tables_do_not_fit_people(self):
+        warn = lambda b: json.dumps(self.f.card(1, {"date": "2099-01-01", "time": "19:00", **b}), ensure_ascii=False)
+        self.assertIn("8 คน ต้องใช้ 2 โต๊ะ (โต๊ะละ 4 คน) · เลือกไว้ 1", warn({"guests": 8, "tables": "A1"}))
+        self.assertIn("2 คน ใช้ได้ 1 โต๊ะ (โต๊ะละ 4 คน) · เลือกไว้ 3", warn({"guests": 2, "tables": "B4-B6"}))
+        for ok in ({"guests": 8, "tables": "A1, A2"}, {"guests": 4, "tables": "Bar1"}, {"guests": 30, "zone": "ห้องแอร์"}, {"guests": 12, "tables": ""}):
+            self.assertNotIn("⚠️", warn(ok), ok)
+
     def test_reject_asks_first(self):
         self.book()
         m = self.f.press("no", self.rid, "ดอย")
@@ -139,7 +146,7 @@ class Staff(Base):
         self.assertEqual(self.told, [])
 
     def test_deposit_must_be_received_first(self):
-        self.book(tables="B4-B6", guests=20)
+        self.book(tables="", guests=20, zone="ห้องแอร์")   # 20 คนต้อง 5 โต๊ะ ผังทดสอบมีไม่พอ → ขอแบบโซน
         self.f.announce()
         self.assertIn("มัดจำ ฿2,000 · ยังไม่ได้รับ", " ".join(texts(self.pushed[0][1]["flex"])))
         m = self.f.press("ok", self.rid, "ดอย")
